@@ -1,7 +1,7 @@
 PREFIX ?= /usr/local
 SCAN_UI_DIR := scan_ui
 SCAN_CIMGUI_DIR := cimgui
-M2SDR_VERSION := 1.1.0
+M2SDR_VERSION := 1.2.0
 
 # Backend selection: USE_RUNTIME (default), USE_LITEPCIE, or USE_LITEETH.
 # USE_RUNTIME builds one binary set that can open either pcie: or eth: devices.
@@ -107,6 +107,7 @@ LIBM2SDR_OBJS = \
 	libm2sdr/m2sdr_stream.o \
 	libm2sdr/m2sdr_mwaitx.o \
 	libm2sdr/m2sdr_rf.o \
+	libm2sdr/m2sdr_gain_cal.o \
 	libm2sdr/m2sdr_sata.o \
 	libm2sdr/m2sdr_utils.o \
 	libm2sdr/m2sdr_json.o \
