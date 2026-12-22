@@ -241,11 +241,16 @@ class UBXTimeUTCDecoder(LiteXModule):
             )
         ]
 
-        # Stage 2: epoch.
+        # Stage 2: epoch. The unsigned part goes through its own 40-bit signal: summed directly
+        # with the signed rounding term, Migen emits $signed({1'd0, (days*86400 + sod)}), and a
+        # Verilog concatenation sizes its contents to their own 17 bits, so the hardware epoch
+        # wrapped modulo 2**17 (the Python simulator, with unbounded integers, did not).
+        s2_base = Signal(40)
+        self.comb += s2_base.eq(s1_days*86400 + s1_sod)
         self.sync += [
             self.decoded.eq(s1_valid),
             If(s1_valid,
-                self.epoch.eq(s1_days*86400 + s1_sod + s1_round),
+                self.epoch.eq(s2_base + s1_round),
                 self.utc_valid.eq(s1_utc),
                 self.t_acc.eq(p_tacc),
                 self.nano.eq(p_nano),
