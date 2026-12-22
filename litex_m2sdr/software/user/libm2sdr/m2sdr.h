@@ -61,7 +61,7 @@ enum m2sdr_error {
  * major in sync with the installed shared-library SONAME. */
 #define M2SDR_API_VERSION 0x00010203
 #define M2SDR_ABI_VERSION 0x00010000
-#define M2SDR_VERSION_STRING "1.2.3"
+#define M2SDR_VERSION_STRING "1.2.4"
 
 struct m2sdr_version {
     uint32_t api;

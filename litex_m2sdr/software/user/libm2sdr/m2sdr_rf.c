@@ -2811,7 +2811,7 @@ int m2sdr_rf_calibrate_interface_delay(struct m2sdr_dev *dev)
 
 static int m2sdr_rx_gain_tag_supported(struct m2sdr_dev *dev)
 {
-#if defined(CSR_HEADER_RX_GAIN_TAG_ADDR) && defined(CSR_CAPABILITY_FEATURES_RX_GAIN_TAG_OFFSET)
+#if defined(CSR_DS_RX_GAIN_TAG_ADDR) && defined(CSR_CAPABILITY_FEATURES_RX_GAIN_TAG_OFFSET)
     uint32_t features = 0;
     if (m2sdr_reg_read(dev, CSR_CAPABILITY_FEATURES_ADDR, &features) != 0)
         return M2SDR_ERR_IO;
@@ -2831,7 +2831,7 @@ int m2sdr_set_rx_gain_tag(struct m2sdr_dev *dev, bool enable, unsigned channel)
         return supported;
     if (!supported)
         return enable ? M2SDR_ERR_UNSUPPORTED : M2SDR_ERR_OK;
-#if defined(CSR_HEADER_RX_GAIN_TAG_ADDR)
+#if defined(CSR_DS_RX_GAIN_TAG_ADDR)
     if (enable) {
         /* The default init params select row 0x16 (RX1); write the channel's row so a phy
          * brought up with other params (or a CTRL_OUT change since) tags the right gain. */
@@ -2846,8 +2846,8 @@ int m2sdr_set_rx_gain_tag(struct m2sdr_dev *dev, bool enable, unsigned channel)
         phy->pdata->ctrl_outs_ctrl.index   = row;
         phy->pdata->ctrl_outs_ctrl.en_mask = M2SDR_CTRL_OUT_ENABLE_ALL;
     }
-    if (m2sdr_reg_write(dev, CSR_HEADER_RX_GAIN_TAG_ADDR,
-                        (enable ? 1u : 0u) << CSR_HEADER_RX_GAIN_TAG_ENABLE_OFFSET) != 0)
+    if (m2sdr_reg_write(dev, CSR_DS_RX_GAIN_TAG_ADDR,
+                        (enable ? 1u : 0u) << CSR_DS_RX_GAIN_TAG_ENABLE_OFFSET) != 0)
         return M2SDR_ERR_IO;
     dev->rx_gain_tag_enable = enable ? 1 : 0;
     dev->rx_gain_tags_num   = 0;
@@ -2870,15 +2870,15 @@ int m2sdr_get_rx_gain_tag(struct m2sdr_dev *dev, bool *enabled, bool *active)
         return supported;
     if (!supported)
         return M2SDR_ERR_UNSUPPORTED;
-#if defined(CSR_HEADER_RX_GAIN_TAG_ADDR) && defined(CSR_HEADER_RX_GAIN_TAG_STATUS_ADDR)
+#if defined(CSR_DS_RX_GAIN_TAG_ADDR) && defined(CSR_DS_RX_GAIN_TAG_STATUS_ADDR)
     uint32_t ctl = 0, status = 0;
-    if (m2sdr_reg_read(dev, CSR_HEADER_RX_GAIN_TAG_ADDR, &ctl) != 0 ||
-        m2sdr_reg_read(dev, CSR_HEADER_RX_GAIN_TAG_STATUS_ADDR, &status) != 0)
+    if (m2sdr_reg_read(dev, CSR_DS_RX_GAIN_TAG_ADDR, &ctl) != 0 ||
+        m2sdr_reg_read(dev, CSR_DS_RX_GAIN_TAG_STATUS_ADDR, &status) != 0)
         return M2SDR_ERR_IO;
     if (enabled)
-        *enabled = (ctl >> CSR_HEADER_RX_GAIN_TAG_ENABLE_OFFSET) & 1u;
+        *enabled = (ctl >> CSR_DS_RX_GAIN_TAG_ENABLE_OFFSET) & 1u;
     if (active)
-        *active = (status >> CSR_HEADER_RX_GAIN_TAG_STATUS_ACTIVE_OFFSET) & 1u;
+        *active = (status >> CSR_DS_RX_GAIN_TAG_STATUS_ACTIVE_OFFSET) & 1u;
     return M2SDR_ERR_OK;
 #else
     return M2SDR_ERR_UNSUPPORTED;

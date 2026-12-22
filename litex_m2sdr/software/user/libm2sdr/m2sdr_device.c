@@ -1156,42 +1156,45 @@ int m2sdr_get_capabilities(struct m2sdr_dev *dev, struct m2sdr_capabilities *cap
     return M2SDR_ERR_OK;
 }
 
-/* The version CSRs sit at fixed offsets after the six original capability CSRs (appended so those
- * never move), so a libm2sdr built against an older image's headers still finds them on a newer
- * image. */
-#if defined(CSR_CAPABILITY_BASE) && !defined(CSR_CAPABILITY_GATEWARE_VERSION_ADDR)
-#define CSR_CAPABILITY_GATEWARE_VERSION_ADDR         (CSR_CAPABILITY_BASE + 0x18L)
-#define CSR_CAPABILITY_GIT_HASH_ADDR                 (CSR_CAPABILITY_BASE + 0x1cL)
-#define CSR_CAPABILITY_BUILD_INFO_ADDR               (CSR_CAPABILITY_BASE + 0x20L)
-#define CSR_CAPABILITY_BUILD_TIME_ADDR               (CSR_CAPABILITY_BASE + 0x24L)
-#define CSR_CAPABILITY_GATEWARE_VERSION_PATCH_OFFSET 0
-#define CSR_CAPABILITY_GATEWARE_VERSION_MINOR_OFFSET 8
-#define CSR_CAPABILITY_GATEWARE_VERSION_MAJOR_OFFSET 16
-#define CSR_CAPABILITY_BUILD_INFO_GIT_DIRTY_OFFSET   0
-#endif
+/* Images 1.1.0 to 1.1.2 had the version CSRs after the six original capability CSRs, where upstream
+ * LiteX-M2SDR has the flash image size, board and chains: only trust 1.1.x there. */
+#define M2SDR_LEGACY_VERSION_OFFSET 0x18L
+#define M2SDR_LEGACY_VERSION_MASK   0xffffff00u
+#define M2SDR_LEGACY_VERSION_1_1    0x00010100u
 
 int m2sdr_get_gateware_version(struct m2sdr_dev *dev, struct m2sdr_gateware_version *version)
 {
     if (!dev || !version)
         return M2SDR_ERR_INVAL;
     memset(version, 0, sizeof(*version));
-#if defined(CSR_CAPABILITY_GATEWARE_VERSION_ADDR)
-    /* Older images have no CSR here: the capability bank reads 0 for an unused address. */
+#if defined(CSR_DS_GATEWARE_VERSION_ADDR)
+    /* Older images have no block here: it reads 0. */
+    uint32_t base = CSR_DS_GATEWARE_VERSION_ADDR;
     uint32_t v = 0, hash = 0, info = 0, t = 0;
-    if (m2sdr_reg_read(dev, CSR_CAPABILITY_GATEWARE_VERSION_ADDR, &v) != 0 ||
-        m2sdr_reg_read(dev, CSR_CAPABILITY_GIT_HASH_ADDR, &hash) != 0 ||
-        m2sdr_reg_read(dev, CSR_CAPABILITY_BUILD_INFO_ADDR, &info) != 0 ||
-        m2sdr_reg_read(dev, CSR_CAPABILITY_BUILD_TIME_ADDR, &t) != 0)
+    if (m2sdr_reg_read(dev, base, &v) != 0)
         return M2SDR_ERR_IO;
+#if defined(CSR_CAPABILITY_BASE)
+    if (v == 0) {
+        base = CSR_CAPABILITY_BASE + M2SDR_LEGACY_VERSION_OFFSET;
+        if (m2sdr_reg_read(dev, base, &v) != 0)
+            return M2SDR_ERR_IO;
+        if ((v & M2SDR_LEGACY_VERSION_MASK) != M2SDR_LEGACY_VERSION_1_1)
+            v = 0;
+    }
+#endif
     if (v == 0)
         return M2SDR_ERR_OK;
+    if (m2sdr_reg_read(dev, base + 0x4, &hash) != 0 ||
+        m2sdr_reg_read(dev, base + 0x8, &info) != 0 ||
+        m2sdr_reg_read(dev, base + 0xc, &t)    != 0)
+        return M2SDR_ERR_IO;
     version->known      = true;
     version->version    = v;
-    version->major      = (uint16_t)(v >> CSR_CAPABILITY_GATEWARE_VERSION_MAJOR_OFFSET);
-    version->minor      = (uint8_t)(v >> CSR_CAPABILITY_GATEWARE_VERSION_MINOR_OFFSET);
-    version->patch      = (uint8_t)(v >> CSR_CAPABILITY_GATEWARE_VERSION_PATCH_OFFSET);
+    version->major      = (uint16_t)(v >> CSR_DS_GATEWARE_VERSION_MAJOR_OFFSET);
+    version->minor      = (uint8_t)(v >> CSR_DS_GATEWARE_VERSION_MINOR_OFFSET);
+    version->patch      = (uint8_t)(v >> CSR_DS_GATEWARE_VERSION_PATCH_OFFSET);
     version->git_hash   = hash;
-    version->git_dirty  = ((info >> CSR_CAPABILITY_BUILD_INFO_GIT_DIRTY_OFFSET) & 1u) != 0;
+    version->git_dirty  = ((info >> CSR_DS_BUILD_INFO_GIT_DIRTY_OFFSET) & 1u) != 0;
     version->build_time = t;
 #endif
     return M2SDR_ERR_OK;

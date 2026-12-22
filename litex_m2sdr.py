@@ -50,7 +50,7 @@ from litescope import LiteScopeAnalyzer
 
 from litex_m2sdr import Platform, _io_baseboard, M2_PCIE_GT_LOCS
 
-from litex_m2sdr.gateware.capability       import Capability
+from litex_m2sdr.gateware.capability       import Capability, DSRegisters
 
 # Gateware build provenance ------------------------------------------------------------------------
 
@@ -298,9 +298,13 @@ class BaseSoC(SoCMini):
 
         # Time.
         "time_gen"         : 17,
+
+        # Distributed Spectrum blocks: 46-49, free in upstream LiteX-M2SDR (which keeps 50-56 and
+        # 60-63 for the boards, 57-59 for extra PCIe DMA channels; 45 is left to the automatic ones).
+        "vrt_rx"           : 46,
+        "ds"               : 47,
         "gps"              : 48,
         "m2_gpio"          : 49,
-        "vrt_rx"           : 50,
 
         # PCIe.
         "pcie_phy"         : 10,
@@ -481,7 +485,6 @@ class BaseSoC(SoCMini):
         # Capability -------------------------------------------------------------------------------
 
         capability_wr_sfp = 0 if wr_sfp is None else wr_sfp
-        git_hash, git_dirty = gateware_git_revision()
         self.capability = Capability(
             # API Version.
             api_version_str = "1.0",
@@ -528,11 +531,6 @@ class BaseSoC(SoCMini):
             jtagbone       = with_jtagbone,
             eth_sfp        = eth_sfp,
             wr_sfp         = capability_wr_sfp,
-
-            # Gateware release + build provenance (capability gateware_version/git_hash/build_*).
-            git_hash       = git_hash,
-            git_dirty      = git_dirty,
-            build_time     = int(os.environ.get("SOURCE_DATE_EPOCH", time.time())),
         )
 
         # SI5351 Clock Generator -------------------------------------------------------------------
@@ -1027,6 +1025,16 @@ class BaseSoC(SoCMini):
             # VITA 49.2 framing stamps frames with the first word's rfic_clk cycle.
             with_rx_sink_timestamp = with_rx_vrt,
         )
+
+        # DS Registers: gateware release + build provenance, RX gain tag control.
+        git_hash, git_dirty = gateware_git_revision()
+        self.ds = DSRegisters(
+            header_rx  = self.header.rx if with_rx_gain_tag else None,
+            git_hash   = git_hash,
+            git_dirty  = git_dirty,
+            build_time = int(os.environ.get("SOURCE_DATE_EPOCH", time.time())),
+        )
+
         # Timed-TX gate: feed the FPGA time so the TX header extractor holds each frame until
         # its air-time (header timestamp) and drops too-late frames (see gateware/header.py).
         self.comb += self.header.tx.time.eq(self.time_gen.time)

@@ -619,26 +619,6 @@ class TXRXHeader(LiteXModule):
                 self._tx_underflow.status.eq(self.tx.underflow),
                 self.rx.rx_offset.eq(self._rx_offset.storage),
             ]
-            # RX gain tag CSRs, appended after every pre-existing HEADER CSR for the same
-            # address-compatibility reason (presence is advertised by the capability
-            # features.rx_gain_tag bit).
-            if with_rx_gain_tag:
-                self._rx_gain_tag = CSRStorage(fields=[
-                    CSRField("enable", size=1, offset=0, reset=0, values=[
-                        ("``0b0``", "RX header word is the legacy sync word."),
-                        ("``0b1``", "RX header word is the RX gain tag (needs header_enable)."),
-                    ]),
-                ], description="RX gain tag control. Change only while the RX DMA is stopped.")
-                self._rx_gain_tag_status = CSRStatus(fields=[
-                    CSRField("active", size=1, offset=0,
-                        description="The gain-tag path is in use (enable, header_enable and a frame that fits the frame FIFO)."),
-                    CSRField("fifo_depth", size=16, offset=16, reset=self.rx.framer.fifo_depth,
-                        description="Frame FIFO depth in words: the longest frame that can be tagged."),
-                ])
-                self.comb += [
-                    self.rx.gain_tag_enable.eq(self._rx_gain_tag.fields.enable),
-                    self._rx_gain_tag_status.fields.active.eq(self.rx.gain_tag_active),
-                ]
             self.sync += [
                 # Reset.
                 If(self.tx.reset,
