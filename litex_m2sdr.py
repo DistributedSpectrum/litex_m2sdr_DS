@@ -11,6 +11,7 @@ import os
 import sys
 import argparse
 import subprocess
+import time
 
 from migen import *
 
@@ -50,6 +51,21 @@ from litescope import LiteScopeAnalyzer
 from litex_m2sdr import Platform, _io_baseboard
 
 from litex_m2sdr.gateware.capability       import Capability
+
+# Gateware build provenance ------------------------------------------------------------------------
+
+def gateware_git_revision():
+    """(first 8 hex digits of HEAD as an int, tree dirty) of this repository; (0, False) when git
+    or the repository is unavailable (e.g. a source tarball)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        rev = subprocess.check_output(["git", "-C", here, "rev-parse", "--short=8", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True).strip()
+        dirty = subprocess.check_output(["git", "-C", here, "status", "--porcelain", "--untracked-files=no"],
+            stderr=subprocess.DEVNULL, text=True).strip() != ""
+        return int(rev[:8], 16), dirty
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return 0, False
 from litex_m2sdr.gateware.clock_discipline import MMCMPhaseDiscipline, PTPClock10Discipline
 from litex_m2sdr.gateware.si5351           import SI5351
 from litex_m2sdr.gateware.ad9361.core import AD9361RFIC
@@ -59,6 +75,7 @@ from litex_m2sdr.gateware.time        import TimeGenerator, TimeNsToPS
 from litex_m2sdr.gateware.ptp_discipline import PTPTimeDiscipline, TimeDisciplineCDC
 from litex_m2sdr.gateware.ptp_identity   import PTPIdentityTracker
 from litex_m2sdr.gateware.pps         import PPSGenerator, PPSInput
+from litex_m2sdr.gateware.gps         import GPSTime
 from litex_m2sdr.gateware.pcie        import (
     PCIeLinkResetWorkaround,
     LitePCIeWishboneBurstReadSlave,
@@ -279,6 +296,7 @@ class BaseSoC(SoCMini):
 
         # Time.
         "time_gen"         : 17,
+        "gps"              : 48,
 
         # PCIe.
         "pcie_phy"         : 10,
@@ -336,12 +354,18 @@ class BaseSoC(SoCMini):
         with_jtagbone          = True,
         with_gpio              = False,
         pps_input              = "m2",
+        pps_forward            = None,
+        with_gps               = False, gps_baudrate=115200, gps_rx_only=False,
         with_rfic_oversampling = False,
         with_rfic_rx_timestamp = False,
         with_rx_gain_tag       = True,
     ):
         if pps_input in ("tp1", "tp2") and with_gpio:
             raise ValueError("PPS input on TP1/TP2 cannot be used with --with-gpio.")
+        # M.2 forwarding drives pin 24 (PPS_OUT), not the pin 22 input, so it combines with every
+        # PPS input.
+        if pps_forward not in (None, "m2"):
+            raise ValueError("PPS forward output must be M.2 PPS_OUT (m2).")
 
         if with_pcie_ptm and not with_pcie:
             raise ValueError("PCIe PTM requires PCIe to be enabled")
@@ -432,6 +456,7 @@ class BaseSoC(SoCMini):
         # Capability -------------------------------------------------------------------------------
 
         capability_wr_sfp = 0 if wr_sfp is None else wr_sfp
+        git_hash, git_dirty = gateware_git_revision()
         self.capability = Capability(
             # API Version.
             api_version_str = "1.0",
@@ -466,11 +491,19 @@ class BaseSoC(SoCMini):
             rfic_oversampling = with_rfic_oversampling,
             rx_gain_tag       = with_rx_gain_tag,
 
+            # GPS time input.
+            gps               = with_gps,
+
             # Board.
             variant        = variant,
             jtagbone       = with_jtagbone,
             eth_sfp        = eth_sfp,
             wr_sfp         = capability_wr_sfp,
+
+            # Gateware release + build provenance (capability gateware_version/git_hash/build_*).
+            git_hash       = git_hash,
+            git_dirty      = git_dirty,
+            build_time     = int(os.environ.get("SOURCE_DATE_EPOCH", time.time())),
         )
 
         # SI5351 Clock Generator -------------------------------------------------------------------
@@ -513,7 +546,27 @@ class BaseSoC(SoCMini):
             pps_pad = platform.request("pps_in")
         else:
             pps_pad = platform.request(f"pps_in_{pps_input}")
-        self.pps_in = PPSInput(pps_pad)
+        self.pps_in = PPSInput(pps_pad, time=self.time_gen.time)
+
+        # Forward the external PPS to M.2 PPS_OUT (pin 24), e.g. to a host PPS GPIO, straight from
+        # the input pad: IBUF -> OBUF, a few ns and no clock quantization.
+        if pps_forward is not None:
+            self.comb += platform.request(f"pps_out_{pps_forward}").eq(pps_pad)
+
+        # GPS Time ---------------------------------------------------------------------------------
+
+        # GPS UART (UBX-NAV-TIMEUTC) + qualified PPS -> board time in UTC (see gateware/gps.py). The
+        # PPS is the same pad as pps_in; the UART is on the M.2 breakout's Synchro_GPIO2/3.
+        if with_gps:
+            self.gps = GPSTime(
+                # rx_only: the FPGA -> GPS line is not requested, so no M.2 pin is driven and the
+                # image is safe to load without the breakout (the F9P is provisioned over USB).
+                uart_pads    = platform.request("gps_uart_rx" if gps_rx_only else "gps_uart"),
+                pps_pad      = pps_pad,
+                time_gen     = self.time_gen,
+                sys_clk_freq = sys_clk_freq,
+                baudrate     = gps_baudrate,
+            )
 
         self.pps_gen = PPSGenerator(
             clk_freq = sys_clk_freq,
@@ -907,6 +960,10 @@ class BaseSoC(SoCMini):
             # Per-word AD9361 CTRL_OUT gain byte, consumed by the RX header gain tag.
             with_rx_gain      = with_rx_gain_tag,
         )
+        if with_rfic_rx_timestamp:
+            # Latch the RX timestamp counter on each external PPS edge (pps_in_rfic_cycles CSR):
+            # maps rfic_clk cycles, and so sample times, onto the PPS second.
+            self.pps_in.add_cycle_latch(self.ad9361.rx_timestamp, cd="rfic", name="rfic")
         self.ad9361.add_prbs()
         self.ad9361.add_agc()
 
@@ -1780,6 +1837,7 @@ def main():
     parser.add_argument("--with-rfic-oversampling", action="store_true", help="Double the RFIC clock to enable the oversampling mode.")
     parser.add_argument("--with-rx-gain-tag", action=argparse.BooleanOptionalAction, default=True,
         help="Tag each RX DMA header with the AD9361 RX1 gain index over its frame (default on; not with --with-rfic-oversampling).")
+    parser.add_argument("--with-rfic-rx-timestamp", action="store_true", help="Add a per-word rfic_clk timestamp to the RX stream and latch it on PPS edges.")
 
     # PCIe parameters.
     parser.add_argument("--with-pcie",       action="store_true", help="Enable PCIe Communication.")
@@ -1813,6 +1871,13 @@ def main():
     parser.add_argument("--with-gpio",       action="store_true",     help="Enable GPIO support.")
     parser.add_argument("--pps-input", default="m2", choices=["m2", "tp1", "tp2"],
         help="PPS input pin (M.2 PPS_IN, TP1, or TP2).")
+    parser.add_argument("--with-gps", action="store_true",
+        help="GPS time input: UBX-NAV-TIMEUTC on the M.2 breakout UART (Synchro_GPIO2/3) + the PPS input sync the board time to UTC.")
+    parser.add_argument("--gps-baudrate", default=115200, type=int, help="GPS UART baud rate at reset (CSR-adjustable).")
+    parser.add_argument("--gps-rx-only", action="store_true",
+        help="With --with-gps: inputs only (GPS UART RX + PPS); the FPGA drives no M.2 breakout pin, so the image is safe without the breakout.")
+    parser.add_argument("--pps-forward", default=None, choices=["m2"],
+        help="Forward the PPS input to M.2 PPS_OUT (pin 24), e.g. to a host PPS GPIO.")
 
     # White Rabbit parameters.
     parser.add_argument("--with-white-rabbit",   action="store_true",                        help="Enable White-Rabbit Support.")
@@ -1888,6 +1953,7 @@ def main():
         # RFIC.
         with_rfic_oversampling = args.with_rfic_oversampling,
         with_rx_gain_tag       = args.with_rx_gain_tag,
+        with_rfic_rx_timestamp = args.with_rfic_rx_timestamp,
 
         # PCIe.
         with_pcie     = args.with_pcie,
@@ -1920,6 +1986,10 @@ def main():
         # GPIOs.
         with_gpio     = args.with_gpio,
         pps_input     = args.pps_input,
+        pps_forward   = args.pps_forward,
+        with_gps      = args.with_gps,
+        gps_baudrate  = args.gps_baudrate,
+        gps_rx_only   = args.gps_rx_only,
         with_jtagbone = not args.without_jtagbone,
 
         # White Rabbit.
@@ -1992,6 +2062,8 @@ def main():
             r += "_rfic_oversampling"
         if not args.with_rx_gain_tag:
             r += "_no_rx_gain_tag"
+        if args.with_gps:
+            r += "_gps_rx" if args.gps_rx_only else "_gps"
         if args.without_jtagbone:
             r += "_no_jtagbone"
         return r

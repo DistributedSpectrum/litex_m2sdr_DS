@@ -53,6 +53,32 @@ The default PPS input is M.2 pin 22 (`PPS_IN`). For easier wiring, the input can
 
 TP1 and TP2 are general-purpose test points on FPGA pins E22 and D22. The selected input is synchronized to the system clock, with rising edges reported through the `pps_in` CSRs (`status.level`, `status.pulse`, and `count`). A TP1/TP2 PPS selection uses those pins instead of the regular GPIO feature, so it cannot be combined with `--with-gpio`. All three inputs require a ground-referenced 3.3V logic PPS signal; do not apply 5V. For M.2 pin 22, use a carrier or adapter that actually routes the otherwise NC pin.
 
+Each rising edge also latches the board time into the `pps_in_time` CSR (ns). With `--with-rfic-rx-timestamp`, the same edge latches the RX timestamp counter (rfic_clk cycles) into `pps_in_rfic_cycles`, which maps sample times onto the PPS second; the difference between two consecutive latches is the rfic_clk frequency against the PPS reference. Both latches see the edge 2 cycles after the pin in their own clock domain (MultiReg), so they carry a fixed offset plus up to one cycle of sampling uncertainty (8 ns sys, ~4 ns rfic).
+
+`--pps-forward=m2` copies the PPS input straight to M.2 pin 24 (`PPS_OUT`) (input buffer to output buffer, no clock), for example to also feed a host PPS GPIO. It drives pin 24, so it combines with any PPS input. The output is 3.3V: check the receiving GPIO's voltage first.
+
+```sh
+./litex_m2sdr.py --pps-input=m2  --pps-forward=m2  --with-rfic-rx-timestamp --build # M.2 pin 22 in, pin 24 out.
+```
+
+## GPS Time Input (M.2 Breakout)
+
+The M.2 breakout carries a Gateworks GW16143 (u-blox ZED-F9P) to the SDR: GPS UART1 TX on `Synchro_GPIO2` (M.2 pin 30, `A18`), GPS RX on `Synchro_GPIO3` (pin 32, `A21`), and the timepulse on `PPS_IN` (pin 22, `K18`). All are 3.3V.
+
+`--with-gps` adds the GPS time core (`gateware/gps.py`). It decodes UBX-NAV-TIMEUTC (Fletcher checksum, validUTC flag) into a UTC second, qualifies the PPS (8-cycle glitch filter, 0.9 s refractory window after each accepted edge), and can load the board time with `(S + 1) * 1e9 + sync_offset` ns on the PPS that starts second `S + 1`. RX header timestamps and timed TX then run on GPS UTC. It is off by default because pins 28 to 36 are only safe to drive with the breakout fitted. `--gps-rx-only` builds the core with inputs only (GPS UART RX on pin 30 plus `PPS_IN`) and drives no breakout pin, so that image is safe to load without the breakout. The F9P is provisioned over USB anyway.
+
+```sh
+./litex_m2sdr.py --variant=m2 --with-pcie --pcie-lanes=4 --with-gps --pps-forward=m2 --build
+```
+
+Provision the F9P over its USB port first: NAV-TIMEUTC on UART1 at 115200 baud (the gateware default, `m2sdr_gps_set_baudrate()` changes it) and the timepulse on the UTC top of the second. Software control is in libm2sdr: `m2sdr_gps_get_status()`, `m2sdr_gps_set_sync()` (off, every PPS, or once), `m2sdr_gps_set_sync_offset()`. `pps_time_ns` (board time latched on every qualified PPS, before any sync) measures the board clock against GPS; `m2sdr_set_refclk_ppm()` trims it.
+
+**PPS bypass.** `m2sdr_gps_set_pps_bypass(dev, true)` (or `m2sdr_util gps-pps-bypass on`) makes the GPS core ignore the PPS pin: no PPS is qualified, latched, counted or used to sync, so the board time free-runs while UBX decoding continues. Use it when the PPS line is missing, noisy or not trusted. It is off after power-up or a reload, survives re-opening the device, and shows in `gps-status`. The `pps_in` CSRs keep watching the pin, so you can still see whether edges arrive. The bladeRF_DS gps_uart image (FPGA v0.19.1) has the same switch (`bladerf_set_gps_pps_bypass()`, `bladeRF-cli set gps_pps_bypass 1`).
+
+## Gateware Version
+
+The capability block reports the gateware release, the litex_m2sdr commit it was built from (with a dirty flag), and the build time: `m2sdr_get_gateware_version()`, `m2sdr_util info` ("Gateware Version"), and the ds service log. Releases start at v1.1.0 (`GATEWARE_VERSION` in `gateware/capability.py`). Every change bumps the patch number only. Compare versions as integers with `M2SDR_GATEWARE_VERSION(major, minor, patch)`. Images built before the register existed report `known = false`; their build date is still in the SoC identifier.
+
 ## User LED Behavior
 
 The board exposes a single monochrome `user_led`, so the gateware uses it as a layered status indicator rather than a simple on/off flag:

@@ -59,9 +59,9 @@ enum m2sdr_error {
 
 /* libm2sdr starts its public compatibility story at v1.0.0. Keep the ABI
  * major in sync with the installed shared-library SONAME. */
-#define M2SDR_API_VERSION 0x00010200
+#define M2SDR_API_VERSION 0x00010201
 #define M2SDR_ABI_VERSION 0x00010000
-#define M2SDR_VERSION_STRING "1.2.0"
+#define M2SDR_VERSION_STRING "1.2.1"
 
 struct m2sdr_version {
     uint32_t api;
@@ -278,6 +278,25 @@ struct m2sdr_capabilities {
     uint32_t sata_config;
 };
 
+/* Gateware release, read from the FPGA at runtime (Distributed Spectrum images from v1.1.0 on;
+ * every change bumps the patch number). Compare versions as integers:
+ *     if (gw.known && gw.version >= M2SDR_GATEWARE_VERSION(1, 1, 2)) ...
+ * An image built before the register existed reads known = false with every field 0; its build
+ * date is still in m2sdr_devinfo.identification. */
+#define M2SDR_GATEWARE_VERSION(major, minor, patch) \
+    (((uint32_t)(major) << 16) | ((uint32_t)(minor) << 8) | (uint32_t)(patch))
+
+struct m2sdr_gateware_version {
+    bool     known;       /* The image reports a gateware version.                       */
+    uint32_t version;     /* M2SDR_GATEWARE_VERSION(major, minor, patch).                */
+    uint16_t major;
+    uint8_t  minor;
+    uint8_t  patch;
+    uint32_t git_hash;    /* First 8 hex digits of the litex_m2sdr commit (0: unknown).  */
+    bool     git_dirty;   /* Built from a tree with uncommitted changes.                 */
+    uint64_t build_time;  /* Build time, UTC seconds since 1970 (0: unknown).            */
+};
+
 #define M2SDR_SATA_SERIAL_MAX   21
 #define M2SDR_SATA_FIRMWARE_MAX 9
 #define M2SDR_SATA_MODEL_MAX    41
@@ -484,6 +503,11 @@ enum m2sdr_feature_flag {
 #else
     M2SDR_FEATURE_RX_GAIN_TAG = 0,
 #endif
+#ifdef CSR_CAPABILITY_FEATURES_GPS_OFFSET
+    M2SDR_FEATURE_GPS = 1u << CSR_CAPABILITY_FEATURES_GPS_OFFSET,
+#else
+    M2SDR_FEATURE_GPS = 0,
+#endif
 };
 
 enum m2sdr_feature_mask {
@@ -674,6 +698,9 @@ int  m2sdr_get_device_list(struct m2sdr_devinfo *list, size_t max, size_t *count
 /* Read stable transport/path/serial/identifier metadata from an open device. */
 int  m2sdr_get_device_info(struct m2sdr_dev *dev, struct m2sdr_devinfo *info);
 int  m2sdr_get_capabilities(struct m2sdr_dev *dev, struct m2sdr_capabilities *caps);
+/* Gateware release and build provenance (struct m2sdr_gateware_version). M2SDR_ERR_OK with
+ * known = false on an image that predates the version register. */
+int  m2sdr_get_gateware_version(struct m2sdr_dev *dev, struct m2sdr_gateware_version *version);
 int  m2sdr_get_identifier(struct m2sdr_dev *dev, char *buf, size_t len);
 int  m2sdr_get_fpga_git_hash(struct m2sdr_dev *dev, uint32_t *hash);
 int  m2sdr_get_clock_info(struct m2sdr_dev *dev, struct m2sdr_clock_info *info);
@@ -732,6 +759,67 @@ int  m2sdr_gpio_read(struct m2sdr_dev *dev, uint8_t *value);
 /* Time */
 int  m2sdr_get_time(struct m2sdr_dev *dev, uint64_t *time_ns);
 int  m2sdr_set_time(struct m2sdr_dev *dev, uint64_t time_ns);
+
+/* GPS time input (gateware built with --with-gps, capability M2SDR_FEATURE_GPS).
+ *
+ * A u-blox receiver (Gateworks GW16143 ZED-F9P on the M.2 breakout) sends UBX-NAV-TIMEUTC on its
+ * UART1 to the FPGA (Synchro_GPIO2/3) and its timepulse to PPS_IN. The gateware decodes the UTC
+ * second, qualifies the PPS (glitch filter + 0.9 s refractory window), and can load the board time
+ * with (S + 1) * 1e9 + sync_offset ns on the PPS that starts second S + 1. RX header timestamps,
+ * m2sdr_get_time() and timed TX then all run on GPS UTC (ns since 1970), with no host clock in the
+ * path. The F9P must be provisioned (over its USB port) to output NAV-TIMEUTC on UART1 at the
+ * gateware baud (115200 by default) with its timepulse on the UTC top of the second.
+ *
+ * Between syncs the board time runs on the SI5351-derived 100 MHz clock: pps_time_ns, latched on
+ * every qualified PPS before any sync, measures that clock against GPS. While syncing every PPS,
+ * pps_time_ns - (sync_epoch + 1) * 1e9 - sync_offset_ns is the error the second accumulated (the
+ * size of the step the sync applied); m2sdr_set_refclk_ppm() trims the SI5351 (and with it the
+ * AD9361 sample clock) to drive it toward zero. */
+enum m2sdr_gps_sync_mode {
+    M2SDR_GPS_SYNC_OFF       = 0, /* Decode and monitor only; the board time is not touched. */
+    M2SDR_GPS_SYNC_EVERY_PPS = 1, /* Load the board time on every qualified PPS with fresh UTC. */
+    M2SDR_GPS_SYNC_ONCE      = 2, /* Load it on the next such PPS, then free-run.               */
+};
+
+struct m2sdr_gps_status {
+    bool     utc_valid;       /* Last good NAV-TIMEUTC had validUTC and in-range fields.     */
+    bool     utc_fresh;       /* A valid decode within the last 1.5 s.                       */
+    bool     pps_alive;       /* A qualified PPS within the last 1.5 s.                      */
+    bool     pending;         /* A valid decode is waiting for the next PPS.                 */
+    bool     synced;          /* The last qualified PPS loaded the board time.               */
+    bool     once_armed;      /* A one-shot sync is armed.                                   */
+    bool     sync_every;      /* Sync mode is M2SDR_GPS_SYNC_EVERY_PPS.                       */
+    bool     time_sync_enable;/* The time generator accepts syncs (time_gen sync_enable).    */
+    bool     pps_bypass;      /* The PPS pin is ignored (m2sdr_gps_set_pps_bypass()).        */
+    uint64_t epoch;           /* UTC seconds of the last valid decode.                       */
+    uint32_t t_acc_ns;        /* Time accuracy estimate of the last good frame.              */
+    int32_t  nano_ns;         /* nano field of the last good frame.                          */
+    uint64_t pps_time_ns;     /* Board time latched on the last qualified PPS (before sync). */
+    uint64_t sync_epoch;      /* S of the last sync: board time = (S + 1) * 1e9 + offset.     */
+    uint32_t sync_offset_ns;  /* PPS pin -> time write latency compensation.                 */
+    uint32_t baudrate;        /* UART baud from the tuning word.                             */
+    uint32_t msg_count;       /* Good NAV-TIMEUTC frames.                                    */
+    uint32_t ck_errors;       /* NAV-TIMEUTC frames with a bad checksum.                     */
+    uint32_t pps_count;       /* Qualified PPS edges.                                        */
+    uint32_t pps_rejected;    /* PPS edges ignored inside the refractory window.             */
+    uint32_t sync_count;      /* Syncs applied.                                              */
+    uint32_t pps_no_utc;      /* Qualified PPS edges with no fresh valid decode pending.     */
+};
+
+/* All return M2SDR_ERR_UNSUPPORTED on gateware without the GPS input. */
+int  m2sdr_gps_get_status(struct m2sdr_dev *dev, struct m2sdr_gps_status *status);
+/* Select the sync mode; any mode other than OFF also sets the time generator's sync_enable
+ * (M2SDR_ERR_STATE while PTP owns the board time). */
+int  m2sdr_gps_set_sync(struct m2sdr_dev *dev, enum m2sdr_gps_sync_mode mode);
+int  m2sdr_gps_set_baudrate(struct m2sdr_dev *dev, uint32_t baudrate);
+int  m2sdr_gps_set_sync_offset(struct m2sdr_dev *dev, uint32_t offset_ns);
+int  m2sdr_gps_clear_counters(struct m2sdr_dev *dev);
+/* PPS bypass: with bypass = true the gateware ignores the PPS pin. No PPS is qualified, latched,
+ * counted or used to sync, so the board time free-runs (whatever the sync mode); UBX decoding
+ * continues. For a PPS line that is missing, noisy or not trusted. Off at power-up/reload; kept
+ * across opens and by the other m2sdr_gps_* calls. The pps_in CSRs still see the pin. The
+ * bladeRF_DS gps_uart image has the same switch (bladerf_set_gps_pps_bypass()). */
+int  m2sdr_gps_set_pps_bypass(struct m2sdr_dev *dev, bool bypass);
 int  m2sdr_get_ptp_status(struct m2sdr_dev *dev, struct m2sdr_ptp_status *status);
 int  m2sdr_get_ptp_discipline_config(struct m2sdr_dev *dev, struct m2sdr_ptp_discipline_config *cfg);
 int  m2sdr_set_ptp_discipline_config(struct m2sdr_dev *dev, const struct m2sdr_ptp_discipline_config *cfg);
@@ -828,6 +916,9 @@ int  m2sdr_set_rx_frequency(struct m2sdr_dev *dev, uint64_t freq);
 int  m2sdr_set_tx_frequency(struct m2sdr_dev *dev, uint64_t freq);
 int  m2sdr_set_rx_gain(struct m2sdr_dev *dev, int64_t gain);
 int  m2sdr_set_rx_gain_chan(struct m2sdr_dev *dev, unsigned channel, int64_t gain);
+/* The RX gain (dB) in force on channel, read from the AD9361: the manual gain, or what the AGC
+ * chose. M2SDR_ERR_STATE when the RX path is disabled or fast-attack AGC has not locked yet. */
+int  m2sdr_get_rx_gain_chan(struct m2sdr_dev *dev, unsigned channel, int64_t *gain);
 int  m2sdr_set_tx_att(struct m2sdr_dev *dev, int64_t attenuation_db);
 int  m2sdr_set_rfic_loopback(struct m2sdr_dev *dev, uint8_t mode);
 int  m2sdr_set_fpga_prbs_tx(struct m2sdr_dev *dev, bool enable);
@@ -890,6 +981,14 @@ int m2sdr_stream_deactivate(struct m2sdr_dev *dev, enum m2sdr_direction directio
  * LitePCIe this resyncs the userspace ring counters with the kernel, whose
  * counters restart across a stop/start cycle. */
 int m2sdr_stream_activate(struct m2sdr_dev *dev, enum m2sdr_direction direction);
+/* RX start alignment (LitePCIe). The gateware's DMA synchronizer holds a started RX stream until
+ * the next PPS of the board time, and the driver re-arms it on every RX start, so by default the
+ * first buffer after m2sdr_stream_activate(RX) arrives on the next whole second: up to 1 s later.
+ * With pps_aligned = false, later RX activations bypass the synchronizer and RX starts at once
+ * (each buffer still carries its timestamp when the RX header is on). The driver clears the
+ * bypass whenever RX stops, so it is re-applied on every activation. Returns
+ * M2SDR_ERR_UNSUPPORTED on a transport or gateware without the synchronizer. */
+int m2sdr_set_rx_start_pps_aligned(struct m2sdr_dev *dev, bool pps_aligned);
 int m2sdr_stream_release(struct m2sdr_dev *dev, enum m2sdr_direction direction);
 
 /* LiteEth stream-control helpers.
