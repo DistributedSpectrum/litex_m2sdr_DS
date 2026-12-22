@@ -10,10 +10,10 @@ from litex.soc.interconnect.csr import *
 
 # Gateware Version ---------------------------------------------------------------------------------
 
-# Distributed Spectrum gateware release, readable at runtime (capability gateware_version; libm2sdr
+# Distributed Spectrum gateware release, readable at runtime (ds gateware_version; libm2sdr
 # m2sdr_get_gateware_version()). Every change that ships bumps the patch number only; major.minor
 # stay put. Images built before this register existed read 0 there.
-GATEWARE_VERSION = "1.1.2"
+GATEWARE_VERSION = "1.1.3"
 
 def gateware_version_word(version_str):
     """major.minor.patch -> (major << 16) | (minor << 8) | patch (compares as an integer)."""
@@ -48,12 +48,7 @@ class Capability(LiteXModule):
         gps=0,
         # M.2 breakout GPIO / VITA 49.2 RX framing.
         m2_gpio=0,
-        rx_vrt=0,
-        # Gateware release and build provenance.
-        gateware_version_str = GATEWARE_VERSION,
-        git_hash             = 0,
-        git_dirty            = False,
-        build_time           = 0):
+        rx_vrt=0):
 
         # API Version.
         # ------------
@@ -79,13 +74,14 @@ class Capability(LiteXModule):
                 description="Hardware timed-TX gate (and its timestamp-offset CSRs) is present."),
             CSRField("rfic_oversampling", size=1, offset=9, reset=int(rfic_oversampling),
                 description="RFIC oversampling datapath (128-bit, 491.52 MHz, 2T2R@122.88) is present."),
-            CSRField("rx_gain_tag", size=1, offset=10, reset=int(rx_gain_tag),
-                description="RX header gain tag (AD9361 CTRL_OUT gain index per frame, HEADER rx_gain_tag CSRs) is present."),
-            CSRField("gps", size=1, offset=11, reset=int(gps),
+            # Bits 10-23 are left to upstream LiteX-M2SDR. Distributed Spectrum features: 24-31.
+            CSRField("rx_gain_tag", size=1, offset=24, reset=int(rx_gain_tag),
+                description="RX header gain tag (AD9361 CTRL_OUT gain index per frame, DS rx_gain_tag CSRs) is present."),
+            CSRField("gps", size=1, offset=25, reset=int(gps),
                 description="GPS time input (UBX-NAV-TIMEUTC UART + qualified PPS -> board time sync, GPS CSRs) is present."),
-            CSRField("m2_gpio", size=1, offset=12, reset=int(m2_gpio),
+            CSRField("m2_gpio", size=1, offset=26, reset=int(m2_gpio),
                 description="M.2 breakout GPIO (PPS_IN, PPS_OUT, Synchro_GPIO1-5 as host tristate GPIO, M2_GPIO CSRs) is present."),
-            CSRField("rx_vrt", size=1, offset=13, reset=int(rx_vrt),
+            CSRField("rx_vrt", size=1, offset=27, reset=int(rx_vrt),
                 description="VITA 49.2 RX framing with GPS UTC TSI/TSF (VRT_RX CSRs) is present."),
             # Reserved bits for future features.
         ], description="Hardware feature presence bitfield.")
@@ -178,10 +174,27 @@ class Capability(LiteXModule):
             # Reserved bits.
         ], description="Board-level configuration.")
 
+# DS Registers -------------------------------------------------------------------------------------
+
+class DSRegisters(LiteXModule):
+    """Distributed Spectrum registers, in a CSR location of their own.
+
+    They used to be appended to the capability and header blocks, at addresses upstream LiteX-M2SDR
+    then gave to other registers (flash image size, board, chains, TX gating). Nothing of ours is
+    appended to an upstream block any more: see the CSR locations 45-49 in litex_m2sdr.py.
+    Append only: the addresses of the existing registers do not move. Images without the block read
+    0 here, which software takes as "unversioned".
+
+    header_rx: RX header inserter with a gain tag (None: the gain tag registers read 0).
+    """
+    def __init__(self, header_rx=None,
+        gateware_version_str = GATEWARE_VERSION,
+        git_hash             = 0,
+        git_dirty            = False,
+        build_time           = 0):
+
         # Gateware Version / Build Info.
         # ------------------------------
-        # Appended after the existing capability CSRs so their addresses do not move; older images
-        # read 0 here, which software takes as "unversioned".
         self._gateware_version = CSRStatus(32, fields=[
             CSRField("patch", size=8,  offset=0,  reset=gateware_version_word(gateware_version_str) & 0xff,
                 description="Patch number: bumped for every change."),
@@ -198,3 +211,23 @@ class Capability(LiteXModule):
         ], description="Build flags.")
         self._build_time = CSRStatus(32, reset=build_time & 0xffffffff,
             description="Build time, UTC seconds since 1970 (0: unknown).")
+
+        # RX Gain Tag.
+        # ------------
+        self._rx_gain_tag = CSRStorage(fields=[
+            CSRField("enable", size=1, offset=0, reset=0, values=[
+                ("``0b0``", "RX header word is the legacy sync word."),
+                ("``0b1``", "RX header word is the RX gain tag (needs header_enable)."),
+            ]),
+        ], description="RX gain tag control. Change only while the RX DMA is stopped.")
+        self._rx_gain_tag_status = CSRStatus(fields=[
+            CSRField("active", size=1, offset=0,
+                description="The gain-tag path is in use (enable, header_enable and a frame that fits the frame FIFO)."),
+            CSRField("fifo_depth", size=16, offset=16, reset=0 if header_rx is None else header_rx.framer.fifo_depth,
+                description="Frame FIFO depth in words: the longest frame that can be tagged."),
+        ])
+        if header_rx is not None:
+            self.comb += [
+                header_rx.gain_tag_enable.eq(self._rx_gain_tag.fields.enable),
+                self._rx_gain_tag_status.fields.active.eq(header_rx.gain_tag_active),
+            ]

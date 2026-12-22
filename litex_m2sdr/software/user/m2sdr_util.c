@@ -1885,6 +1885,32 @@ void scratch_test(void)
 
 #ifdef CSR_FLASH_BASE
 
+/* Flash image size, which is also the offset of the operational image (the fallback image is at 0).
+ * Upstream LiteX-M2SDR gateware reports it at this address, but our images 1.1.0 to 1.1.2 have their
+ * version there: taken as a size, the write would land in the fallback image. */
+#ifndef CSR_CAPABILITY_FLASH_IMAGE_SIZE_ADDR
+#define CSR_CAPABILITY_FLASH_IMAGE_SIZE_ADDR (CSR_CAPABILITY_BASE + 0x18L)
+#endif
+#define FLASH_IMAGE_SIZE_MIN (1u << 20)
+#define FLASH_IMAGE_SIZE_MAX (1u << 27)
+
+static bool flash_image_size_valid(uint32_t size)
+{
+    return size >= FLASH_IMAGE_SIZE_MIN && size <= FLASH_IMAGE_SIZE_MAX && (size & (size - 1)) == 0;
+}
+
+static uint32_t flash_image_size(void)
+{
+    struct m2sdr_dev *conn = m2sdr_open_dev();
+    uint32_t size = m2sdr_read32(conn, CSR_CAPABILITY_FLASH_IMAGE_SIZE_ADDR);
+
+    m2sdr_close_dev(conn);
+    if (!flash_image_size_valid(size))
+        size = CONFIG_FLASH_IMAGE_SIZE;
+    printf("Flash offset: 0x%08x (operational image)\n", size);
+    return size;
+}
+
 #ifdef FLASH_WRITE
 
 static void flash_progress(void *opaque, const char *fmt, ...)
@@ -5216,13 +5242,15 @@ int main(int argc, char **argv)
 #ifdef FLASH_WRITE
     else if (cmd_is(cmd, "flash_write", "flash-write")) {
         const char *filename;
-        uint32_t offset = CONFIG_FLASH_IMAGE_SIZE;  /* Operational */
+        uint32_t offset;
         if (!have_args(optind, argc, 1))
             goto show_help;
         filename = argv[optind++];
         if (optind < argc) {
             if (!parse_next_u32_arg("flash offset", argv, &optind, &offset))
                 exit(1);
+        } else {
+            offset = flash_image_size();
         }
         if (!g_force_flash_write && !confirm_flash_write()) {
             fprintf(stderr, "Aborted.\n");
@@ -5234,7 +5262,7 @@ int main(int argc, char **argv)
     else if (cmd_is(cmd, "flash_read", "flash-read")) {
         const char *filename;
         uint32_t size = 0;
-        uint32_t offset = CONFIG_FLASH_IMAGE_SIZE; /* Operational */
+        uint32_t offset;
         if (!have_args(optind, argc, 2))
             goto show_help;
         filename = argv[optind++];
@@ -5243,6 +5271,8 @@ int main(int argc, char **argv)
         if (optind < argc) {
             if (!parse_next_u32_arg("flash offset", argv, &optind, &offset))
                 exit(1);
+        } else {
+            offset = flash_image_size();
         }
         flash_read(filename, size, offset);
     }
