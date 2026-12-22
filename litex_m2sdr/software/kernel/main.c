@@ -103,7 +103,8 @@ struct litepcie_dma_chan {
 	uint32_t writer_interrupt;
 	uint32_t reader_interrupt;
 	uint32_t buf_size;    /* Per-channel DMA buffer size (bytes)  */
-	uint32_t buf_per_irq; /* Per-channel MSI divisor (buffers)    */
+	uint32_t rx_per_irq;  /* Per-channel MSI divisor, writer (RX) */
+	uint32_t tx_per_irq;  /* Per-channel MSI divisor, reader (TX) */
 	dma_addr_t reader_handle[DMA_BUFFER_COUNT];
 	dma_addr_t writer_handle[DMA_BUFFER_COUNT];
 	uint32_t *reader_addr[DMA_BUFFER_COUNT];
@@ -252,16 +253,34 @@ static DEFINE_IDA(litepcie_ida);
  *
  *   modprobe m2sdr dma_buffer_size=8192,512 dma_buffer_per_irq=8,1
  *
+ * dma_rx_buffer_per_irq / dma_tx_buffer_per_irq override dma_buffer_per_irq for one direction
+ * (per DMA channel too, 0 = follow dma_buffer_per_irq). An MSI per RX buffer hands every buffer
+ * to the application as soon as it is written, while TX keeps a coarser cadence, e.g.:
+ *
+ *   modprobe m2sdr dma_rx_buffer_per_irq=1
+ *
  * All validated in litepcie_dma_check_params() at module load. */
 static int dma_buffer_count = DMA_BUFFER_COUNT;
 static unsigned int dma_buffer_size[DMA_CHANNEL_COUNT] = {
 	[0 ... DMA_CHANNEL_COUNT - 1] = DMA_BUFFER_SIZE
 };
+/* Reset of the SoC at probe. Off by default: the reset also restarts the system PLL while the
+ * PCIe core stays up, and the board can then send a malformed TLP to the host (fatal error at
+ * the root port; hosts have locked up on it). The probe stops the DMA engines and the
+ * interrupts instead. reset_at_probe=1 restores the previous behaviour. */
+static bool reset_at_probe;
+module_param(reset_at_probe, bool, 0444);
+MODULE_PARM_DESC(reset_at_probe, "Reset the SoC at probe (default 0: stop the DMA engines and the interrupts instead)");
+
 static unsigned int dma_buffer_per_irq[DMA_CHANNEL_COUNT] = {
 	[0 ... DMA_CHANNEL_COUNT - 1] = DMA_BUFFER_PER_IRQ
 };
+static unsigned int dma_rx_buffer_per_irq[DMA_CHANNEL_COUNT];
+static unsigned int dma_tx_buffer_per_irq[DMA_CHANNEL_COUNT];
 static int dma_buffer_size_argc;
 static int dma_buffer_per_irq_argc;
+static int dma_rx_buffer_per_irq_argc;
+static int dma_tx_buffer_per_irq_argc;
 module_param(dma_buffer_count, int, 0444);
 MODULE_PARM_DESC(dma_buffer_count, "Active DMA ring depth: power of two, 2..DMA_BUFFER_COUNT (default DMA_BUFFER_COUNT = "
 	__stringify(DMA_BUFFER_COUNT) ", the gateware DMA table depth). Lower (e.g. 8) for low-latency timed TX.");
@@ -273,6 +292,25 @@ module_param_array(dma_buffer_per_irq, uint, &dma_buffer_per_irq_argc, 0444);
 MODULE_PARM_DESC(dma_buffer_per_irq,
 	"Per-DMA-channel number of buffers per MSI, comma separated; must divide dma_buffer_count "
 	"and stay strictly below it (default " __stringify(DMA_BUFFER_PER_IRQ) " for every channel)");
+module_param_array(dma_rx_buffer_per_irq, uint, &dma_rx_buffer_per_irq_argc, 0444);
+MODULE_PARM_DESC(dma_rx_buffer_per_irq,
+	"Per-DMA-channel buffers per MSI for RX (DMA writer) only, comma separated; 0 (default) "
+	"follows dma_buffer_per_irq");
+module_param_array(dma_tx_buffer_per_irq, uint, &dma_tx_buffer_per_irq_argc, 0444);
+MODULE_PARM_DESC(dma_tx_buffer_per_irq,
+	"Per-DMA-channel buffers per MSI for TX (DMA reader) only, comma separated; 0 (default) "
+	"follows dma_buffer_per_irq");
+
+/* Buffers per MSI of a channel in one direction: the direction's own value, else the shared one. */
+static inline uint32_t litepcie_dma_rx_per_irq(int i)
+{
+	return dma_rx_buffer_per_irq[i] ? dma_rx_buffer_per_irq[i] : dma_buffer_per_irq[i];
+}
+
+static inline uint32_t litepcie_dma_tx_per_irq(int i)
+{
+	return dma_tx_buffer_per_irq[i] ? dma_tx_buffer_per_irq[i] : dma_buffer_per_irq[i];
+}
 
 static struct class *litepcie_class;
 static dev_t litepcie_dev_t;
@@ -679,7 +717,13 @@ static int litepcie_dma_check_params(void)
 
 	for (i = 0; i < DMA_CHANNEL_COUNT; i++) {
 		uint32_t size    = dma_buffer_size[i];
-		uint32_t per_irq = dma_buffer_per_irq[i];
+		/* The values in force: the shared one is only checked when a direction follows it. */
+		uint32_t per_irq[2] = { litepcie_dma_rx_per_irq(i), litepcie_dma_tx_per_irq(i) };
+		const char *per_irq_name[2] = {
+			dma_rx_buffer_per_irq[i] ? "dma_rx_buffer_per_irq" : "dma_buffer_per_irq",
+			dma_tx_buffer_per_irq[i] ? "dma_tx_buffer_per_irq" : "dma_buffer_per_irq",
+		};
+		int k;
 
 		if (size == 0 || size > DMA_BUFFER_SIZE_MAX ||
 		    (size % DMA_BUFFER_SIZE_ALIGN)) {
@@ -709,11 +753,13 @@ static int litepcie_dma_check_params(void)
 			}
 		}
 
-		if (per_irq < 1 || per_irq >= (uint32_t)dma_buffer_count ||
-		    (dma_buffer_count % per_irq) != 0) {
-			pr_err("dma_buffer_per_irq[%d]=%u invalid: must divide dma_buffer_count and be strictly less than it (1..%d)\n",
-			       i, per_irq, dma_buffer_count / 2);
-			return -EINVAL;
+		for (k = 0; k < 2; k++) {
+			if (per_irq[k] < 1 || per_irq[k] >= (uint32_t)dma_buffer_count ||
+			    (dma_buffer_count % per_irq[k]) != 0) {
+				pr_err("%s[%d]=%u invalid: must divide dma_buffer_count and be strictly less than it (1..%d)\n",
+				       per_irq_name[k], i, per_irq[k], dma_buffer_count / 2);
+				return -EINVAL;
+			}
 		}
 	}
 
@@ -795,7 +841,7 @@ static void litepcie_dma_writer_start(struct litepcie_device *s, int chan_num)
 #ifndef DMA_BUFFER_ALIGNED
 			DMA_LAST_DISABLE |
 #endif
-			(!(i % dmachan->buf_per_irq == 0)) * DMA_IRQ_DISABLE | /* Generate an MSI every n buffers */
+			(!(i % dmachan->rx_per_irq == 0)) * DMA_IRQ_DISABLE | /* Generate an MSI every n buffers */
 			dmachan->buf_size);
 		/* Fill 32-bit Address LSB */
 		litepcie_writel(s, dmachan->base + PCIE_DMA_WRITER_TABLE_VALUE_OFFSET + 4, (dmachan->writer_handle[i] >>  0) & 0xffffffff);
@@ -869,7 +915,7 @@ static void litepcie_dma_reader_start(struct litepcie_device *s, int chan_num)
 #ifndef DMA_BUFFER_ALIGNED
 			DMA_LAST_DISABLE |
 #endif
-			(!(i % dmachan->buf_per_irq == 0)) * DMA_IRQ_DISABLE | /* Generate an MSI every n buffers */
+			(!(i % dmachan->tx_per_irq == 0)) * DMA_IRQ_DISABLE | /* Generate an MSI every n buffers */
 			dmachan->buf_size);
 		/* Fill 32-bit Address LSB */
 		litepcie_writel(s, dmachan->base + PCIE_DMA_READER_TABLE_VALUE_OFFSET + 4, (dmachan->reader_handle[i] >>  0) & 0xffffffff);
@@ -1003,12 +1049,47 @@ static void litepcie_stop_dma(struct litepcie_device *s)
 	}
 }
 
+#ifdef CSR_CTRL_RESET_ADDR
+/* Disable the DMA engines the board may still be running at probe, after a stop that was not clean
+ * (crash, kexec), and tell if they are idle. A write request that waits for the bus master enable
+ * is not cancelled by the disable: it would go out to a buffer of the previous driver, already
+ * freed, once the board may master the bus. Gateware without the idle status bit reads as busy. */
+static bool litepcie_dma_quiet(struct litepcie_device *s)
+{
+	static const uint32_t engines[] = {
+		CSR_PCIE_DMA0_BASE + PCIE_DMA_WRITER_ENABLE_OFFSET,
+		CSR_PCIE_DMA0_BASE + PCIE_DMA_READER_ENABLE_OFFSET,
+#ifdef CSR_PCIE_DMA1_BASE
+		CSR_PCIE_DMA1_BASE + PCIE_DMA_WRITER_ENABLE_OFFSET,
+		CSR_PCIE_DMA1_BASE + PCIE_DMA_READER_ENABLE_OFFSET,
+#endif
+	};
+	int i, retry;
+
+	for (i = 0; i < ARRAY_SIZE(engines); i++)
+		litepcie_writel(s, engines[i], 0);
+	for (i = 0; i < ARRAY_SIZE(engines); i++) {
+		for (retry = 0; retry < 10; retry++) {
+			uint32_t v = litepcie_readl(s, engines[i]);
+
+			if (v != 0xffffffff && (v & PCIE_DMA_IDLE_STATUS))
+				break;
+			usleep_range(100, 200);
+		}
+		if (retry == 10)
+			return false;
+	}
+	return true;
+}
+#endif
+
 /* Interrupt handler for LitePCIe events */
 static irqreturn_t litepcie_interrupt(int irq, void *data)
 {
 	struct litepcie_device *s = (struct litepcie_device *) data;
 	struct litepcie_chan *chan;
 	uint32_t loop_status;
+	int64_t hw_pos;
 	uint32_t clear_mask, irq_vector, irq_enable;
 	int i;
 
@@ -1066,11 +1147,20 @@ static irqreturn_t litepcie_interrupt(int irq, void *data)
 		if (irq_vector & (1 << chan->dma.writer_interrupt)) {
 			loop_status = litepcie_readl(s, chan->dma.base +
 				PCIE_DMA_WRITER_TABLE_LOOP_STATUS_OFFSET);
-			chan->dma.writer_hw_count &= ((~(dma_buffer_count - 1) << 16) & 0xffffffffffff0000);
-			chan->dma.writer_hw_count |= (loop_status >> 16) * dma_buffer_count + (loop_status & 0xffff);
-			if (chan->dma.writer_hw_count_last > chan->dma.writer_hw_count)
-				chan->dma.writer_hw_count += (1 << (ilog2(dma_buffer_count) + 16));
-			chan->dma.writer_hw_count_last = chan->dma.writer_hw_count;
+			/* The loop status is the position of the last descriptor the writer executed, not
+			 * a number of buffers: (index, count) is (0, 0) once the first buffer is written,
+			 * and this interrupt is raised at the end of a buffer. The buffers written are
+			 * one more than the position. Without the +1, each buffer was only handed to
+			 * the application when the next one was complete (one buffer of RX latency).
+			 * writer_hw_count_last keeps the position, to extend it beyond its 32 bits.
+			 */
+			hw_pos = chan->dma.writer_hw_count_last;
+			hw_pos &= ((~(dma_buffer_count - 1) << 16) & 0xffffffffffff0000);
+			hw_pos |= (loop_status >> 16) * dma_buffer_count + (loop_status & 0xffff);
+			if (chan->dma.writer_hw_count_last > hw_pos)
+				hw_pos += (1 << (ilog2(dma_buffer_count) + 16));
+			chan->dma.writer_hw_count_last = hw_pos;
+			chan->dma.writer_hw_count      = hw_pos + 1;
 			litepcie_dma_update_level_stats(&chan->dma);
 #ifdef DEBUG_MSI
 			dev_dbg(&s->dev->dev, "MSI DMA%d Writer buf: %lld\n", i,
@@ -1473,7 +1563,7 @@ static unsigned int litepcie_poll(struct file *file, poll_table *wait)
 	 * covers several, but on a channel raising an MSI per buffer it would add
 	 * two buffer times of latency to every record. */
 	if ((chan->dma.writer_hw_count - chan->dma.writer_sw_count) >
-	    min_t(uint32_t, 2, chan->dma.buf_per_irq - 1))
+	    min_t(uint32_t, 2, chan->dma.rx_per_irq - 1))
 		mask |= POLLIN | POLLRDNORM;
 
 	if ((chan->dma.reader_sw_count - chan->dma.reader_hw_count) < dma_buffer_count/2)
@@ -2279,6 +2369,9 @@ static struct ptp_clock_info litepcie_ptp_info = {
 /* Probe the LitePCIe PCI device */
 static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
+#ifdef CSR_CTRL_RESET_ADDR
+	bool do_reset;
+#endif
 	int ret  = 0;
 	int irqs = 0;
 	uint8_t rev_id;
@@ -2352,10 +2445,30 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 		goto fail1;
 	}
 
-	/* Reset LitePCIe core */
+	/* Start from a quiet core: no interrupt source enabled. The DMA engines are stopped
+	 * below, once their registers are known and before the board may master the bus. */
+	litepcie_writel(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR, 0);
+
 #ifdef CSR_CTRL_RESET_ADDR
-	litepcie_writel(litepcie_dev, CSR_CTRL_RESET_ADDR, 1);
-	msleep(10);
+	do_reset = reset_at_probe;
+	if (!do_reset && !litepcie_dma_quiet(litepcie_dev)) {
+		dev_warn(&dev->dev, "DMA not idle at probe (unclean stop?), resetting the SoC\n");
+		do_reset = true;
+	}
+	if (do_reset) {
+		litepcie_writel(litepcie_dev, CSR_CTRL_RESET_ADDR, 1);
+		msleep(10);
+
+		/* The core does not always answer 10 ms after its reset (the PLL locks again):
+		 * wait for the first word of the identifier, 1 s at most. */
+		for (i = 0; i < 20; i++) {
+			if (litepcie_readl(litepcie_dev, CSR_IDENTIFIER_MEM_BASE) != 0xffffffff)
+				break;
+			msleep(50);
+		}
+		if (i)
+			dev_info(&dev->dev, "Core ready after %d more read(s) of the identifier\n", i);
+	}
 #endif
 
 	/* Read and display the FPGA identifier.
@@ -2438,7 +2551,8 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 		litepcie_dev->chan[i].index           = i;
 		litepcie_dev->chan[i].litepcie_dev    = litepcie_dev;
 		litepcie_dev->chan[i].dma.buf_size    = dma_buffer_size[i];
-		litepcie_dev->chan[i].dma.buf_per_irq = dma_buffer_per_irq[i];
+		litepcie_dev->chan[i].dma.rx_per_irq  = litepcie_dma_rx_per_irq(i);
+		litepcie_dev->chan[i].dma.tx_per_irq  = litepcie_dma_tx_per_irq(i);
 		litepcie_dev->chan[i].dma.writer_lock = 0;
 		litepcie_dev->chan[i].dma.reader_lock = 0;
 		init_waitqueue_head(&litepcie_dev->chan[i].wait_rd);
@@ -2481,9 +2595,10 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 	for (i = 0; i < litepcie_dev->channels; i++) {
 		struct litepcie_dma_chan *dmachan = &litepcie_dev->chan[i].dma;
 
-		dev_info(&dev->dev, "DMA%d: %d x %u bytes (%zu KiB ring), MSI every %u buffer(s)\n",
+		dev_info(&dev->dev, "DMA%d: %d x %u bytes (%zu KiB ring), MSI every %u RX / %u TX buffer(s)\n",
 			 i, dma_buffer_count, dmachan->buf_size,
-			 (size_t)dma_buffer_count * dmachan->buf_size / 1024, dmachan->buf_per_irq);
+			 (size_t)dma_buffer_count * dmachan->buf_size / 1024, dmachan->rx_per_irq,
+			 dmachan->tx_per_irq);
 	}
 
 	/* Allocate all DMA buffers */
@@ -2493,8 +2608,9 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 		goto fail2;
 	}
 
-	/* Core was reset and DMA buffers are now mapped: it is safe to let the
+	/* Core is quiet (or was reset) and DMA buffers are now mapped: it is safe to let the
 	 * device bus-master (held off since pcim_enable_device above). */
+	litepcie_stop_dma(litepcie_dev);
 	pci_set_master(dev);
 
 #ifdef LITEPCIE_HAS_SATA_DMA

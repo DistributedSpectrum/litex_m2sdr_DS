@@ -59,9 +59,9 @@ enum m2sdr_error {
 
 /* libm2sdr starts its public compatibility story at v1.0.0. Keep the ABI
  * major in sync with the installed shared-library SONAME. */
-#define M2SDR_API_VERSION 0x00010202
+#define M2SDR_API_VERSION 0x00010203
 #define M2SDR_ABI_VERSION 0x00010000
-#define M2SDR_VERSION_STRING "1.2.2"
+#define M2SDR_VERSION_STRING "1.2.3"
 
 struct m2sdr_version {
     uint32_t api;

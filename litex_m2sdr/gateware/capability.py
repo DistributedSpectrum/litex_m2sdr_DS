@@ -13,7 +13,7 @@ from litex.soc.interconnect.csr import *
 # Distributed Spectrum gateware release, readable at runtime (capability gateware_version; libm2sdr
 # m2sdr_get_gateware_version()). Every change that ships bumps the patch number only; major.minor
 # stay put. Images built before this register existed read 0 there.
-GATEWARE_VERSION = "1.1.1"
+GATEWARE_VERSION = "1.1.2"
 
 def gateware_version_word(version_str):
     """major.minor.patch -> (major << 16) | (minor << 8) | patch (compares as an integer)."""

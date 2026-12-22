@@ -48,7 +48,7 @@ from litesata.frontend.arbitration import LiteSATACrossbar
 from litesata.frontend.identify    import LiteSATAIdentify, LiteSATAIdentifyCSR
 from litescope import LiteScopeAnalyzer
 
-from litex_m2sdr import Platform, _io_baseboard
+from litex_m2sdr import Platform, _io_baseboard, M2_PCIE_GT_LOCS
 
 from litex_m2sdr.gateware.capability       import Capability
 
@@ -674,7 +674,11 @@ class BaseSoC(SoCMini):
             )
             self.comb += ClockSignal("refclk_pcie").eq(self.pcie_phy.pcie_refclk)
             if variant == "baseboard":
-                self.pcie_phy.add_gt_loc_constraints(["GTPE2_CHANNEL_X0Y4"], by_pipe_lane=False)
+                self.pcie_phy.add_gt_loc_constraints([M2_PCIE_GT_LOCS[3]], by_pipe_lane=False) # PERp3.
+            if variant == "m2" and pcie_lanes > 1:
+                # The PCIe IP's default lane-1 LOC silently wins in x2 builds, putting lane 1 on
+                # M.2 lane 2 (B10/B6): the link can then only train x1.
+                self.pcie_phy.add_gt_loc_constraints(M2_PCIE_GT_LOCS[:pcie_lanes])
             self.pcie_phy.update_config({
                 "PCIe_Blk_Locn"            : "X0Y0",
                 "Base_Class_Menu"          : "Wireless_controller",
@@ -1149,7 +1153,9 @@ class BaseSoC(SoCMini):
                     # inserted headers with the first DMA buffer on every Writer start (frames are
                     # exactly one buffer long, so a phase slip at start would persist for the
                     # whole run).
-                    self.header.rx.reset.eq(~self.pcie_dma0.synchronizer.synced | ~self.pcie_dma0.writer.enable)
+                    self.header.rx.reset.eq(~self.pcie_dma0.synchronizer.synced | ~self.pcie_dma0.writer.enable),
+                    # Same for the BFP8 blocks: the first DMA buffer starts with a block header.
+                    self.ad9361.rx_bitmode.reset.eq(~self.pcie_dma0.synchronizer.synced | ~self.pcie_dma0.writer.enable),
                 )
             ]
         if with_eth:
@@ -1457,6 +1463,10 @@ class BaseSoC(SoCMini):
 
         # RFIC clock domain.
         platform.add_period_constraint(self.ad9361.cd_rfic.clk, 1e9/platform.rfic_clk_freq)
+        # Async crossing to sys by signal, not by name only: the PHY has a second clock domain object
+        # named rfic (reset synchronizer), and which of the two nets is named rfic_clk and which
+        # rfic_clk_1 depends on the build.
+        platform.add_false_path_constraints(self.crg.cd_sys.clk, self.ad9361.cd_rfic.clk)
 
         # Oversampling (491.52 MHz rfic_clk) timing exceptions, owned by the RFIC core/PHY;
         # a no-op on the standard build.
