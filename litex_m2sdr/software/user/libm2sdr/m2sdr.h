@@ -1313,7 +1313,7 @@ int m2sdr_parse_rx_gain_tag(const void *header, struct m2sdr_rx_gain_tag *tag);
 
 /* Enable or disable the tag. Enabling points the AD9361 CTRL_OUT mux at channel's gain row
  * (0 = RX1: row 0x16, 1 = RX2: row 0x17, lock + index; needs the RF layer bound) and sets the
- * HEADER rx_gain_tag CSR. Takes effect on frames formed after the call: change it only while the
+ * DS rx_gain_tag CSR. Takes effect on frames formed after the call: change it only while the
  * RX stream is stopped. The header must also be enabled (m2sdr_set_rx_header()).
  * M2SDR_ERR_UNSUPPORTED on gateware without the tag. */
 int m2sdr_set_rx_gain_tag(struct m2sdr_dev *dev, bool enable, unsigned channel);
