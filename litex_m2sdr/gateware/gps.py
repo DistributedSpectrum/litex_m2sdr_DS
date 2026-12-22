@@ -461,6 +461,21 @@ class GPSTime(LiteXModule):
         counter(self._sync_count,   do_sync)
         counter(self._pps_no_utc,   enable & pps_pulse & ~pending)
 
+        # Outputs for other gateware (sys): the qualified PPS after the bypass, and the decode it
+        # consumes (a valid decode since the last PPS and its UTC seconds, which label the second
+        # that PPS started). On the cycle pps_pulse is high, pending/epoch still describe the
+        # second that ends there (pending clears on the next cycle). See VRTGPSTime.
+        self.pps_pulse = Signal()
+        self.pending   = Signal()
+        self.epoch     = Signal(40)
+        self.pps_alive = Signal()
+        self.comb += [
+            self.pps_pulse.eq(enable & pps_pulse),
+            self.pending.eq(pending),
+            self.epoch.eq(epoch),
+            self.pps_alive.eq(pps_age != pps_alive_cycles),
+        ]
+
         self.comb += [
             self._status.fields.utc_valid.eq(utc_valid),
             self._status.fields.utc_fresh.eq(utc_age != utc_fresh_cycles),

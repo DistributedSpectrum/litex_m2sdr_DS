@@ -139,7 +139,7 @@ class AD9361RFICStreamBypass(LiteXModule):
 class AD9361RFIC(LiteXModule):
     def __init__(self, rfic_pads, spi_pads, sys_clk_freq,
         with_tx_fifo = False, tx_fifo_depth = 8192,
-        with_rx_fifo = False, rx_fifo_depth = 8192,
+        with_rx_fifo = False, rx_fifo_depth = 8192, rx_fifo_timestamp_width = 32,
         oversampling = False,
         with_rx_timestamp = False,
         with_rx_gain = False):
@@ -316,9 +316,19 @@ class AD9361RFIC(LiteXModule):
             self.tx_rfic_fifo = tx_rfic_fifo = AD9361RFICStreamBypass(dw)
             self.comb += tx_rfic_fifo_started.eq(1)
 
+        # With the RX timestamp, the deep FIFO stores only the low rx_fifo_timestamp_width bits of
+        # each word's stamp (rebuilt to RX_TIMESTAMP_WIDTH at its output, see below): 64 bits per
+        # word would cost 8192x139 = 35 BRAMs, and that congests the rfic_clk region.
+        if with_rx_timestamp:
+            self.rx_timestamp = Signal(RX_TIMESTAMP_WIDTH) # rfic_clk cycle counter (driven below).
+        narrow_stamp = with_rx_fifo and with_rx_timestamp and rx_fifo_timestamp_width < RX_TIMESTAMP_WIDTH
+        rx_fifo_layout = rx_dw_layout
+        if narrow_stamp:
+            rx_fifo_layout = stream.EndpointDescription([(name, rx_fifo_timestamp_width) if name == "timestamp"
+                else (name, width) for name, width in rx_dw_layout.payload_layout])
         if with_rx_fifo:
             self.rx_rfic_fifo = rx_rfic_fifo = ClockDomainsRenamer("rfic")(
-                stream.SyncFIFO(rx_dw_layout, depth=rx_fifo_depth, buffered=True)
+                stream.SyncFIFO(rx_fifo_layout, depth=rx_fifo_depth, buffered=True)
             )
         else:
             self.rx_rfic_fifo = rx_rfic_fifo = AD9361RFICStreamBypass(dw, layout=rx_dw_layout)
@@ -379,7 +389,36 @@ class AD9361RFIC(LiteXModule):
             rx_stages.append(rx_gather_ibuf)
             self.rx_gather = rx_gather = ClockDomainsRenamer("rfic")(stream.Converter(64, 128))
             rx_stages.append(rx_gather)
-        rx_stages += [rx_rfic_fifo, rx_cdc, rx_bitmode, rx_buffer, self.source]
+        rx_stages += [rx_rfic_fifo]
+        if with_rx_fifo:
+            # The deep RX FIFO's block RAM read data would otherwise drive the CDC's LUTRAM write
+            # port directly (BRAM clock-to-out + a route across the FIFO's BRAMs): register it in
+            # the rfic domain (same "for timings" pattern as above).
+            self.rx_rfic_fifo_obuf = rx_rfic_fifo_obuf = ClockDomainsRenamer("rfic")(stream.Buffer(rx_fifo_layout))
+            rx_stages.append(rx_rfic_fifo_obuf)
+        if narrow_stamp:
+            # Rebuild the full stamp from a registered snapshot of the live counter (taken one cycle
+            # earlier, so it is never older than the word): the high part is the snapshot's, minus
+            # one if the low part wrapped since the word was stamped. Exact while no word waits in
+            # the FIFO 2**rx_fifo_timestamp_width cycles (17 s at 245.76 MHz for 32 bits).
+            self.rx_stamp_ext = rx_stamp_ext = ClockDomainsRenamer("rfic")(stream.Buffer(rx_dw_layout))
+            self.rx_pipeline_fifo = stream.Pipeline(*rx_stages)
+            w        = rx_fifo_timestamp_width
+            snap_lo  = Signal(w)
+            snap_hi  = Signal(RX_TIMESTAMP_WIDTH - w)
+            snap_hi1 = Signal(RX_TIMESTAMP_WIDTH - w)
+            stamp_lo = rx_rfic_fifo_obuf.source.timestamp
+            self.sync.rfic += [
+                snap_lo.eq(self.rx_timestamp[:w]),
+                snap_hi.eq(self.rx_timestamp[w:]),
+                snap_hi1.eq(self.rx_timestamp[w:] - 1),
+            ]
+            self.comb += [
+                rx_rfic_fifo_obuf.source.connect(rx_stamp_ext.sink, omit={"timestamp"}),
+                rx_stamp_ext.sink.timestamp.eq(Cat(stamp_lo, Mux(stamp_lo > snap_lo, snap_hi1, snap_hi))),
+            ]
+            rx_stages = [rx_stamp_ext]
+        rx_stages += [rx_cdc, rx_bitmode, rx_buffer, self.source]
         self.rx_pipeline = stream.Pipeline(*rx_stages)
 
         # RX Timestamp.
@@ -388,7 +427,7 @@ class AD9361RFIC(LiteXModule):
         # word reaches the sys domain stamped with the cycle it entered the FIFO (a fixed PHY/packer
         # latency after capture). In 1R1T a word holds two samples: 'b' is 'a' + 2 cycles.
         if with_rx_timestamp:
-            self.rx_timestamp = rx_timestamp = Signal(RX_TIMESTAMP_WIDTH)
+            rx_timestamp = self.rx_timestamp
             self.sync.rfic += rx_timestamp.eq(rx_timestamp + 1)
             self.comb += rx_rfic_fifo.sink.timestamp.eq(rx_timestamp)
 

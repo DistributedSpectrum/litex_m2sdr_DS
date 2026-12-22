@@ -59,9 +59,9 @@ enum m2sdr_error {
 
 /* libm2sdr starts its public compatibility story at v1.0.0. Keep the ABI
  * major in sync with the installed shared-library SONAME. */
-#define M2SDR_API_VERSION 0x00010201
+#define M2SDR_API_VERSION 0x00010202
 #define M2SDR_ABI_VERSION 0x00010000
-#define M2SDR_VERSION_STRING "1.2.1"
+#define M2SDR_VERSION_STRING "1.2.2"
 
 struct m2sdr_version {
     uint32_t api;
@@ -508,6 +508,16 @@ enum m2sdr_feature_flag {
 #else
     M2SDR_FEATURE_GPS = 0,
 #endif
+#ifdef CSR_CAPABILITY_FEATURES_M2_GPIO_OFFSET
+    M2SDR_FEATURE_M2_GPIO = 1u << CSR_CAPABILITY_FEATURES_M2_GPIO_OFFSET,
+#else
+    M2SDR_FEATURE_M2_GPIO = 0,
+#endif
+#ifdef CSR_CAPABILITY_FEATURES_RX_VRT_OFFSET
+    M2SDR_FEATURE_RX_VRT = 1u << CSR_CAPABILITY_FEATURES_RX_VRT_OFFSET,
+#else
+    M2SDR_FEATURE_RX_VRT = 0,
+#endif
 };
 
 enum m2sdr_feature_mask {
@@ -820,6 +830,134 @@ int  m2sdr_gps_clear_counters(struct m2sdr_dev *dev);
  * across opens and by the other m2sdr_gps_* calls. The pps_in CSRs still see the pin. The
  * bladeRF_DS gps_uart image has the same switch (bladerf_set_gps_pps_bypass()). */
 int  m2sdr_gps_set_pps_bypass(struct m2sdr_dev *dev, bool bypass);
+
+/* M.2 breakout GPIO (gateware built with --with-m2-gpio, capability M2SDR_FEATURE_M2_GPIO).
+ *
+ * Every pin of the breakout's timing/GPIO headers is a host-controlled tristate GPIO. Each pin is
+ * an input (high-Z) at power-up/reload, so the image is safe on a carrier without the breakout,
+ * and its level can always be read. LOW/HIGH make the FPGA drive it. FUNCTION hands an output
+ * pin to the gateware: PPS_OUT forwards the PPS_IN level (to the Jetson on J4), GPIO3 is the GPS
+ * UART TX (idle high, nothing is sent). The PPS and GPS UART receivers always watch PPS_IN and
+ * GPIO2 whatever the pin mode.
+ *
+ * Caution: PPS_IN, GPIO1 (EXTINT, shared with the Jetson on J4.5) and GPIO2 (GPS UART TX) are
+ * driven by the GPS card. Driving them fights its output through the 33 ohm series resistor;
+ * keep them as inputs unless the GPS cable is unplugged. All pins are 3.3 V. */
+enum m2sdr_m2_gpio_pin {
+    M2SDR_M2_GPIO_PPS_IN  = 0, /* M.2 22, FPGA K18, J3.3 GPS timepulse.            */
+    M2SDR_M2_GPIO_PPS_OUT = 1, /* M.2 24, FPGA Y18, J4.1 to the Jetson.            */
+    M2SDR_M2_GPIO_GPIO1   = 2, /* M.2 28, FPGA A19, J3.2 GPS EXTINT, J4.5.         */
+    M2SDR_M2_GPIO_GPIO2   = 3, /* M.2 30, FPGA A18, J7.3 GPS UART TX -> FPGA.      */
+    M2SDR_M2_GPIO_GPIO3   = 4, /* M.2 32, FPGA A21, J7.2 FPGA -> GPS UART RX.      */
+    M2SDR_M2_GPIO_GPIO4   = 5, /* M.2 34, FPGA A20, J5.5 spare.                    */
+    M2SDR_M2_GPIO_GPIO5   = 6, /* M.2 36, FPGA B20, J5.3 spare.                    */
+    M2SDR_M2_GPIO_COUNT   = 7,
+};
+
+enum m2sdr_m2_gpio_mode {
+    M2SDR_M2_GPIO_INPUT    = 0, /* High-Z (reset).                                  */
+    M2SDR_M2_GPIO_LOW      = 1, /* Drive 0 V.                                       */
+    M2SDR_M2_GPIO_HIGH     = 2, /* Drive 3.3 V.                                     */
+    M2SDR_M2_GPIO_FUNCTION = 3, /* Gateware output function (PPS_OUT, GPIO3 only).  */
+};
+
+struct m2sdr_m2_gpio_state {
+    uint32_t oe;        /* Bit per pin: driven from out.                    */
+    uint32_t out;       /* Bit per pin: level driven when oe is set.        */
+    uint32_t func;      /* Bit per pin: output function selected.           */
+    uint32_t in;        /* Bit per pin: synchronized pin level.             */
+    uint32_t func_mask; /* Pins that have an output function.               */
+};
+
+/* All return M2SDR_ERR_UNSUPPORTED on gateware without the breakout GPIO. */
+int  m2sdr_m2_gpio_set(struct m2sdr_dev *dev, enum m2sdr_m2_gpio_pin pin, enum m2sdr_m2_gpio_mode mode);
+int  m2sdr_m2_gpio_get(struct m2sdr_dev *dev, struct m2sdr_m2_gpio_state *state);
+/* Mode of one pin from a state read with m2sdr_m2_gpio_get(). */
+enum m2sdr_m2_gpio_mode m2sdr_m2_gpio_mode_of(const struct m2sdr_m2_gpio_state *state, unsigned pin);
+/* "pps_in", "pps_out", "gpio1".."gpio5"; NULL out of range. */
+const char *m2sdr_m2_gpio_name(unsigned pin);
+
+/* VITA 49.2 RX framing (gateware built with --with-rx-vrt, capability M2SDR_FEATURE_RX_VRT).
+ *
+ * Enabled, every RX DMA buffer is one VITA 49.2 signal data packet instead of the 16-byte header
+ * + samples: header, stream ID, class ID (OUI + information/packet class), TSI = UTC seconds,
+ * TSF = picoseconds into that second, payload, trailer. All words are big-endian (network
+ * order). An 8192-byte buffer holds 7 prologue words, 2040 payload words (2040 sc16 samples in
+ * 1T1R, 1020 per channel in 2T2R, A/B interleaved) and 1 trailer word.
+ *
+ * TSI/TSF are GPS UTC of the packet's first sample: the gateware counts AD9361 data clock cycles
+ * from each qualified GPS PPS, measures the cycles in each GPS second, and takes the UTC second
+ * from UBX-NAV-TIMEUTC (the GPS core must be receiving it, m2sdr_gps_get_status()). They do not
+ * depend on the board ns clock or on m2sdr_gps_set_sync(). The trailer's Calibrated Time
+ * indicator is set once a UTC second has been decoded, the measured rate is stable (two GPS
+ * seconds within 1/4096) and the packet is within 2 s of a PPS; Reference Lock without the UTC
+ * condition; Sample Loss when the packet starts later than its predecessor's length allows.
+ *
+ * The stream layer does not parse VRT: stream with rx_header_enable = true and
+ * rx_strip_header = false and read whole buffers (m2sdr_sync_rx() of one buffer, or the zero-copy
+ * m2sdr_get_buffer()), then m2sdr_vrt_parse() them. Change the mode only while RX is stopped. */
+#define M2SDR_VRT_BUFFER_WORDS   (8192 / 4)
+#define M2SDR_VRT_PROLOGUE_WORDS 7
+#define M2SDR_VRT_PAYLOAD_WORDS  (M2SDR_VRT_BUFFER_WORDS - M2SDR_VRT_PROLOGUE_WORDS - 1)
+#define M2SDR_VRT_OUI_DS         0xD2D500u /* Placeholder (locally administered), see vrt.py. */
+#define M2SDR_VRT_CLASS_SC16     0x00010001u
+#define M2SDR_VRT_CLASS_SC8      0x00010002u
+#define M2SDR_VRT_CLASS_2CH      0x00000100u /* Or-ed into the packet class for 2T2R. */
+
+struct m2sdr_vrt_rx_status {
+    bool     enabled;       /* VRT framing on.                                       */
+    bool     utc_valid;     /* A UTC second has been decoded from the GPS.           */
+    bool     pps_record;    /* At least one PPS has been recorded.                   */
+    bool     rate_valid;    /* The last GPS second gave a usable cycle count.        */
+    bool     rate_ok;       /* The last two cycle counts agree within 1/4096.         */
+    uint32_t rate_cycles;   /* AD9361 data clock cycles in the last GPS second.      */
+    uint32_t second;        /* UTC second that began at the last PPS.                */
+    uint32_t pps_updates;   /* PPS records taken.                                    */
+    uint32_t epoch_jumps;   /* Decodes whose second disagreed with the running count.*/
+    uint32_t offset_cycles; /* Cycles subtracted from each stamp (AD9361 RX group delay). */
+    uint32_t stream_id;
+    uint32_t class_oui;
+    uint32_t class_codes;
+    uint32_t packets;       /* Packets sent.                                         */
+    uint32_t sample_loss;   /* Packets sent with Sample Loss.                        */
+    uint32_t uncalibrated;  /* Packets sent without Calibrated Time.                 */
+    uint32_t last_tsi;
+    uint64_t last_tsf;
+};
+
+/* Turn VRT framing on or off; also sets the RX header frame length (1020 words with VRT, 1022
+ * without). class_codes 0 selects M2SDR_VRT_CLASS_SC16, with M2SDR_VRT_CLASS_2CH when the PHY is
+ * in 2R2T mode (set the RF channel layout first). */
+int  m2sdr_set_rx_vrt(struct m2sdr_dev *dev, bool enable, uint32_t stream_id, uint32_t class_codes);
+int  m2sdr_get_rx_vrt_status(struct m2sdr_dev *dev, struct m2sdr_vrt_rx_status *status);
+int  m2sdr_set_rx_vrt_offset(struct m2sdr_dev *dev, uint32_t offset_cycles);
+
+struct m2sdr_vrt_packet {
+    uint32_t header;
+    unsigned packet_type;   /* 1 = signal data with stream ID.                       */
+    unsigned packet_count;  /* 4-bit sequence number.                                */
+    unsigned size_words;    /* Packet size from the header.                          */
+    unsigned tsi_type;      /* 1 = UTC.                                              */
+    unsigned tsf_type;      /* 2 = real-time (picoseconds).                          */
+    uint32_t stream_id;
+    uint32_t class_oui;
+    uint32_t class_codes;
+    uint32_t tsi;           /* UTC seconds.                                          */
+    uint64_t tsf;           /* Picoseconds into the second.                          */
+    uint32_t trailer;
+    bool     calibrated;    /* Trailer Calibrated Time (enabled and set).            */
+    bool     valid_data;
+    bool     ref_lock;
+    bool     sample_loss;
+    const uint32_t *payload; /* Big-endian words inside the buffer.                  */
+    unsigned payload_words;
+};
+
+/* Parse one packet from a buffer (in memory as DMA'd). Returns M2SDR_ERR_OK, or
+ * M2SDR_ERR_INVAL for a buffer that is not a packet this gateware makes. */
+int  m2sdr_vrt_parse(const void *buf, size_t len, struct m2sdr_vrt_packet *pkt);
+/* Convert sc16 payload words (big-endian, I << 16 | Q) to host-order interleaved I, Q. */
+void m2sdr_vrt_payload_to_sc16(const uint32_t *payload, unsigned words, int16_t *iq);
 int  m2sdr_get_ptp_status(struct m2sdr_dev *dev, struct m2sdr_ptp_status *status);
 int  m2sdr_get_ptp_discipline_config(struct m2sdr_dev *dev, struct m2sdr_ptp_discipline_config *cfg);
 int  m2sdr_set_ptp_discipline_config(struct m2sdr_dev *dev, const struct m2sdr_ptp_discipline_config *cfg);

@@ -9,6 +9,10 @@ from migen import *
 
 from litex.build.io import DDRTristate
 
+from migen.genlib.cdc import MultiReg
+
+from litex.soc.interconnect.csr import *
+
 from litex.gen import *
 
 from litepcie.common import *
@@ -247,3 +251,69 @@ class GPIO(LiteXModule):
                 # Input (Async).
                 i_async = self.i_async[i],
             )
+
+# M.2 Breakout GPIO --------------------------------------------------------------------------------
+
+# Pins of the LiteX-M2SDR M.2 breakout's timing/GPIO headers (platform resource "m2_gpio"), in
+# resource order. All are 3.3 V LVCMOS straight into the FPGA through a 33 ohm series resistor.
+M2_GPIO_PINS = [
+    # (name,     M.2 pin, FPGA, breakout,                     output function)
+    ("pps_in",   22, "K18", "J3.3 GPS timepulse",              None),
+    ("pps_out",  24, "Y18", "J4.1 to the Jetson",              "PPS forward (the PPS_IN level)"),
+    ("gpio1",    28, "A19", "J3.2 GPS EXTINT, J4.5 (330 ohm)", None),
+    ("gpio2",    30, "A18", "J7.3 GPS UART TX -> FPGA",        None),
+    ("gpio3",    32, "A21", "J7.2 FPGA -> GPS UART RX",        "GPS UART TX (idle high)"),
+    ("gpio4",    34, "A20", "J5.5 spare",                      None),
+    ("gpio5",    36, "B20", "J5.3 spare",                      None),
+]
+M2_GPIO_PPS_IN, M2_GPIO_PPS_OUT, M2_GPIO_GPIO1, M2_GPIO_GPIO2, M2_GPIO_GPIO3, M2_GPIO_GPIO4, M2_GPIO_GPIO5 = range(7)
+
+class M2BreakoutGPIO(LiteXModule):
+    """Host-controlled tristate GPIO on every M.2 breakout header pin.
+
+    Per pin: oe/out (drive it low or high), func (hand an output pin to its gateware function)
+    and in (the synchronized pin level, always readable). At reset every pin is an input (high-Z),
+    so the image is safe on a carrier without the breakout. The pins' input functions (PPS_IN to
+    the PPS/GPS cores, GPIO2 to the GPS UART receiver) always see the pin through `i`, whatever
+    the host drives; func only exists on pps_out and gpio3 and is ignored elsewhere.
+
+    Caution: pps_in, gpio1 and gpio2 are driven by the GPS card on the breakout (timepulse,
+    EXTINT/Jetson line, UART TX). Driving them from the FPGA fights that output through the 33 ohm
+    series resistor (330 ohm on the Jetson side of gpio1); keep them as inputs unless the GPS
+    cable is unplugged.
+    """
+    def __init__(self, pads):
+        n = len(pads)
+        assert n == len(M2_GPIO_PINS)
+        self.i      = Signal(n) # o Raw pad inputs (asynchronous).
+        self.func_o = Signal(n) # i Output function values (pins with a function only).
+        func_mask   = sum(1 << k for k, p in enumerate(M2_GPIO_PINS) if p[4] is not None)
+
+        def fields(desc):
+            return [CSRField(p[0], size=1, offset=k, description=f"{p[0]} (M.2 {p[1]}, {p[2]}, {p[3]}): {desc}")
+                for k, p in enumerate(M2_GPIO_PINS)]
+        self._oe   = CSRStorage(fields=fields("1 = the FPGA drives the pin with out."),
+            description="Output enable per pin (0 = input/high-Z, the reset value).")
+        self._out  = CSRStorage(fields=fields("level driven when oe is set."),
+            description="Output level per pin.")
+        self._func = CSRStorage(fields=fields("1 = the pin outputs its gateware function (pps_out, gpio3 only)."),
+            description="Output function per pin; overrides oe/out. Ignored on pins without a function.")
+        self._in   = CSRStatus(fields=fields("synchronized pin level."),
+            description="Pin levels (2-flop synchronized).")
+        self._func_mask = CSRStatus(n, reset=func_mask, description="Pins that have an output function.")
+
+        # # #
+
+        for k in range(n):
+            t = TSTriple()
+            self.specials += t.get_tristate(pads[k])
+            func = Signal()
+            self.comb += [
+                func.eq(self._func.storage[k] & ((func_mask >> k) & 1)),
+                t.oe.eq(func | self._oe.storage[k]),
+                t.o.eq(Mux(func, self.func_o[k], self._out.storage[k])),
+                self.i[k].eq(t.i),
+            ]
+        in_sync = Signal(n)
+        self.specials += MultiReg(self.i, in_sync)
+        self.comb += [getattr(self._in.fields, p[0]).eq(in_sync[k]) for k, p in enumerate(M2_GPIO_PINS)]

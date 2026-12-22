@@ -2095,6 +2095,254 @@ int m2sdr_gps_set_pps_bypass(struct m2sdr_dev *dev, bool bypass)
 #endif
 }
 
+/* M.2 breakout GPIO --------------------------------------------------------------------------------*/
+
+static int m2sdr_feature_bit(struct m2sdr_dev *dev, int offset)
+{
+    uint32_t features = 0;
+    if (offset < 0)
+        return 0;
+    if (m2sdr_reg_read(dev, CSR_CAPABILITY_FEATURES_ADDR, &features) != 0)
+        return M2SDR_ERR_IO;
+    return (features >> offset) & 1u ? 1 : 0;
+}
+
+#define M2SDR_FEATURE_REQUIRE(dev, offset)             \
+    do {                                               \
+        int _s;                                        \
+        if (!(dev))                                    \
+            return M2SDR_ERR_INVAL;                    \
+        _s = m2sdr_feature_bit(dev, offset);           \
+        if (_s < 0)                                    \
+            return _s;                                 \
+        if (!_s)                                       \
+            return M2SDR_ERR_UNSUPPORTED;              \
+    } while (0)
+
+#if defined(CSR_M2_GPIO_BASE) && defined(CSR_CAPABILITY_FEATURES_M2_GPIO_OFFSET)
+#define M2SDR_M2_GPIO_FEATURE CSR_CAPABILITY_FEATURES_M2_GPIO_OFFSET
+#else
+#define M2SDR_M2_GPIO_FEATURE (-1)
+#endif
+
+static const char *const m2sdr_m2_gpio_names[M2SDR_M2_GPIO_COUNT] = {
+    "pps_in", "pps_out", "gpio1", "gpio2", "gpio3", "gpio4", "gpio5",
+};
+
+const char *m2sdr_m2_gpio_name(unsigned pin)
+{
+    return pin < M2SDR_M2_GPIO_COUNT ? m2sdr_m2_gpio_names[pin] : NULL;
+}
+
+int m2sdr_m2_gpio_get(struct m2sdr_dev *dev, struct m2sdr_m2_gpio_state *state)
+{
+    M2SDR_FEATURE_REQUIRE(dev, M2SDR_M2_GPIO_FEATURE);
+    if (!state)
+        return M2SDR_ERR_INVAL;
+#if defined(CSR_M2_GPIO_BASE)
+    memset(state, 0, sizeof(*state));
+    if (m2sdr_reg_read(dev, CSR_M2_GPIO_OE_ADDR,        &state->oe)        != 0 ||
+        m2sdr_reg_read(dev, CSR_M2_GPIO_OUT_ADDR,       &state->out)       != 0 ||
+        m2sdr_reg_read(dev, CSR_M2_GPIO_FUNC_ADDR,      &state->func)      != 0 ||
+        m2sdr_reg_read(dev, CSR_M2_GPIO_IN_ADDR,        &state->in)        != 0 ||
+        m2sdr_reg_read(dev, CSR_M2_GPIO_FUNC_MASK_ADDR, &state->func_mask) != 0)
+        return M2SDR_ERR_IO;
+    return M2SDR_ERR_OK;
+#else
+    return M2SDR_ERR_UNSUPPORTED;
+#endif
+}
+
+enum m2sdr_m2_gpio_mode m2sdr_m2_gpio_mode_of(const struct m2sdr_m2_gpio_state *state, unsigned pin)
+{
+    uint32_t bit = 1u << pin;
+    if (!state || pin >= M2SDR_M2_GPIO_COUNT)
+        return M2SDR_M2_GPIO_INPUT;
+    if (state->func & state->func_mask & bit)
+        return M2SDR_M2_GPIO_FUNCTION;
+    if (state->oe & bit)
+        return (state->out & bit) ? M2SDR_M2_GPIO_HIGH : M2SDR_M2_GPIO_LOW;
+    return M2SDR_M2_GPIO_INPUT;
+}
+
+int m2sdr_m2_gpio_set(struct m2sdr_dev *dev, enum m2sdr_m2_gpio_pin pin, enum m2sdr_m2_gpio_mode mode)
+{
+    M2SDR_FEATURE_REQUIRE(dev, M2SDR_M2_GPIO_FEATURE);
+    if ((unsigned)pin >= M2SDR_M2_GPIO_COUNT)
+        return M2SDR_ERR_INVAL;
+#if defined(CSR_M2_GPIO_BASE)
+    struct m2sdr_m2_gpio_state st;
+    int rc = m2sdr_m2_gpio_get(dev, &st);
+    uint32_t bit = 1u << pin;
+    if (rc != M2SDR_ERR_OK)
+        return rc;
+    switch (mode) {
+    case M2SDR_M2_GPIO_INPUT:
+        st.func &= ~bit; st.oe &= ~bit;
+        break;
+    case M2SDR_M2_GPIO_LOW:
+        st.func &= ~bit; st.out &= ~bit; st.oe |= bit;
+        break;
+    case M2SDR_M2_GPIO_HIGH:
+        st.func &= ~bit; st.out |= bit; st.oe |= bit;
+        break;
+    case M2SDR_M2_GPIO_FUNCTION:
+        if (!(st.func_mask & bit))
+            return M2SDR_ERR_INVAL; /* No output function on this pin. */
+        st.func |= bit;
+        break;
+    default:
+        return M2SDR_ERR_INVAL;
+    }
+    /* Level before enable, so a pin turned into an output starts at the requested level. */
+    if (m2sdr_reg_write(dev, CSR_M2_GPIO_OUT_ADDR,  st.out)  != 0 ||
+        m2sdr_reg_write(dev, CSR_M2_GPIO_FUNC_ADDR, st.func) != 0 ||
+        m2sdr_reg_write(dev, CSR_M2_GPIO_OE_ADDR,   st.oe)   != 0)
+        return M2SDR_ERR_IO;
+    return M2SDR_ERR_OK;
+#else
+    (void)mode;
+    return M2SDR_ERR_UNSUPPORTED;
+#endif
+}
+
+/* VITA 49.2 RX framing -----------------------------------------------------------------------------*/
+
+#if defined(CSR_VRT_RX_BASE) && defined(CSR_CAPABILITY_FEATURES_RX_VRT_OFFSET)
+#define M2SDR_RX_VRT_FEATURE CSR_CAPABILITY_FEATURES_RX_VRT_OFFSET
+#else
+#define M2SDR_RX_VRT_FEATURE (-1)
+#endif
+
+int m2sdr_set_rx_vrt(struct m2sdr_dev *dev, bool enable, uint32_t stream_id, uint32_t class_codes)
+{
+    M2SDR_FEATURE_REQUIRE(dev, M2SDR_RX_VRT_FEATURE);
+#if defined(CSR_VRT_RX_BASE)
+    /* One packet per 8192-byte DMA buffer: 1024 64-bit words, of which the VRT prologue and
+     * trailer take 4 (the legacy header 2). */
+    uint32_t frame_cycles = 8192 / 8 - (enable ? 4 : 2);
+    if (class_codes == 0) {
+        class_codes = M2SDR_VRT_CLASS_SC16;
+#ifdef CSR_AD9361_PHY_CONTROL_ADDR
+        /* PHY mode 0 is 2R2T: the payload alternates RX1/RX2 words. */
+        uint32_t phy = 0;
+        if (m2sdr_reg_read(dev, CSR_AD9361_PHY_CONTROL_ADDR, &phy) == 0 &&
+            !(phy & (1u << CSR_AD9361_PHY_CONTROL_MODE_OFFSET)))
+            class_codes |= M2SDR_VRT_CLASS_2CH;
+#endif
+    }
+    if (m2sdr_reg_write(dev, CSR_VRT_RX_CONTROL_ADDR, 0) != 0 ||
+        m2sdr_reg_write(dev, CSR_VRT_RX_STREAM_ID_ADDR, stream_id) != 0 ||
+        m2sdr_reg_write(dev, CSR_VRT_RX_CLASS_CODES_ADDR, class_codes) != 0 ||
+        m2sdr_reg_write(dev, CSR_HEADER_RX_FRAME_CYCLES_ADDR, frame_cycles) != 0)
+        return M2SDR_ERR_IO;
+    if (enable &&
+        m2sdr_reg_write(dev, CSR_VRT_RX_CONTROL_ADDR, 1u << CSR_VRT_RX_CONTROL_ENABLE_OFFSET) != 0)
+        return M2SDR_ERR_IO;
+    return M2SDR_ERR_OK;
+#else
+    (void)enable; (void)stream_id; (void)class_codes;
+    return M2SDR_ERR_UNSUPPORTED;
+#endif
+}
+
+int m2sdr_set_rx_vrt_offset(struct m2sdr_dev *dev, uint32_t offset_cycles)
+{
+    M2SDR_FEATURE_REQUIRE(dev, M2SDR_RX_VRT_FEATURE);
+#if defined(CSR_VRT_RX_BASE)
+    if (m2sdr_reg_write(dev, CSR_VRT_RX_TIME_OFFSET_ADDR, offset_cycles) != 0)
+        return M2SDR_ERR_IO;
+    return M2SDR_ERR_OK;
+#else
+    (void)offset_cycles;
+    return M2SDR_ERR_UNSUPPORTED;
+#endif
+}
+
+int m2sdr_get_rx_vrt_status(struct m2sdr_dev *dev, struct m2sdr_vrt_rx_status *status)
+{
+    M2SDR_FEATURE_REQUIRE(dev, M2SDR_RX_VRT_FEATURE);
+    if (!status)
+        return M2SDR_ERR_INVAL;
+#if defined(CSR_VRT_RX_BASE)
+    uint32_t ctl = 0, st = 0;
+    memset(status, 0, sizeof(*status));
+    if (m2sdr_reg_read(dev, CSR_VRT_RX_CONTROL_ADDR,          &ctl)                   != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_TIME_STATUS_ADDR,      &st)                    != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_TIME_RATE_ADDR,        &status->rate_cycles)   != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_TIME_SECOND_ADDR,      &status->second)        != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_TIME_PPS_UPDATES_ADDR, &status->pps_updates)   != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_TIME_EPOCH_JUMPS_ADDR, &status->epoch_jumps)   != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_TIME_OFFSET_ADDR,      &status->offset_cycles) != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_STREAM_ID_ADDR,        &status->stream_id)     != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_CLASS_OUI_ADDR,        &status->class_oui)     != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_CLASS_CODES_ADDR,      &status->class_codes)   != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_PACKETS_ADDR,          &status->packets)       != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_SAMPLE_LOSS_ADDR,      &status->sample_loss)   != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_UNCALIBRATED_ADDR,     &status->uncalibrated)  != 0 ||
+        m2sdr_reg_read(dev, CSR_VRT_RX_LAST_TSI_ADDR,         &status->last_tsi)      != 0 ||
+        m2sdr_read_reg_u64(dev, CSR_VRT_RX_LAST_TSF_ADDR,     &status->last_tsf)      != 0)
+        return M2SDR_ERR_IO;
+    status->enabled    = (ctl >> CSR_VRT_RX_CONTROL_ENABLE_OFFSET) & 1u;
+    status->utc_valid  = (st >> CSR_VRT_RX_TIME_STATUS_UTC_VALID_OFFSET)  & 1u;
+    status->pps_record = (st >> CSR_VRT_RX_TIME_STATUS_PPS_RECORD_OFFSET) & 1u;
+    status->rate_valid = (st >> CSR_VRT_RX_TIME_STATUS_RATE_VALID_OFFSET) & 1u;
+    status->rate_ok    = (st >> CSR_VRT_RX_TIME_STATUS_RATE_OK_OFFSET)    & 1u;
+    return M2SDR_ERR_OK;
+#else
+    return M2SDR_ERR_UNSUPPORTED;
+#endif
+}
+
+static uint32_t m2sdr_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+int m2sdr_vrt_parse(const void *buf, size_t len, struct m2sdr_vrt_packet *pkt)
+{
+    const uint8_t *b = (const uint8_t *)buf;
+    if (!buf || !pkt || len < 8 * 4)
+        return M2SDR_ERR_INVAL;
+    memset(pkt, 0, sizeof(*pkt));
+    pkt->header       = m2sdr_be32(b);
+    pkt->packet_type  = pkt->header >> 28;
+    pkt->packet_count = (pkt->header >> 16) & 0xf;
+    pkt->size_words   = pkt->header & 0xffff;
+    pkt->tsi_type     = (pkt->header >> 22) & 3;
+    pkt->tsf_type     = (pkt->header >> 20) & 3;
+    /* Signal data with stream ID, class ID and trailer: what the gateware makes. */
+    if (pkt->packet_type != 1 || !((pkt->header >> 27) & 1) || !((pkt->header >> 26) & 1))
+        return M2SDR_ERR_INVAL;
+    if (pkt->size_words < 8 || (size_t)pkt->size_words * 4 > len)
+        return M2SDR_ERR_INVAL;
+    pkt->stream_id     = m2sdr_be32(b + 4);
+    pkt->class_oui     = m2sdr_be32(b + 8) & 0xffffff;
+    pkt->class_codes   = m2sdr_be32(b + 12);
+    pkt->tsi           = m2sdr_be32(b + 16);
+    pkt->tsf           = ((uint64_t)m2sdr_be32(b + 20) << 32) | m2sdr_be32(b + 24);
+    pkt->payload       = (const uint32_t *)(b + 28);
+    pkt->payload_words = pkt->size_words - 8;
+    pkt->trailer       = m2sdr_be32(b + (size_t)(pkt->size_words - 1) * 4);
+#define M2SDR_VRT_TRAILER(bit) (((pkt->trailer >> ((bit) + 12)) & 1) && ((pkt->trailer >> (bit)) & 1))
+    pkt->calibrated  = M2SDR_VRT_TRAILER(19);
+    pkt->valid_data  = M2SDR_VRT_TRAILER(18);
+    pkt->ref_lock    = M2SDR_VRT_TRAILER(17);
+    pkt->sample_loss = M2SDR_VRT_TRAILER(12);
+#undef M2SDR_VRT_TRAILER
+    return M2SDR_ERR_OK;
+}
+
+void m2sdr_vrt_payload_to_sc16(const uint32_t *payload, unsigned words, int16_t *iq)
+{
+    const uint8_t *b = (const uint8_t *)payload;
+    for (unsigned i = 0; i < words; i++) {
+        uint32_t v = m2sdr_be32(b + 4 * (size_t)i);
+        iq[2 * i + 0] = (int16_t)(v >> 16);
+        iq[2 * i + 1] = (int16_t)(v & 0xffff);
+    }
+}
+
 /* Read the 64-bit FPGA DNA value used as the stable board serial source. */
 int m2sdr_get_fpga_dna(struct m2sdr_dev *dev, uint64_t *dna)
 {
@@ -2478,6 +2726,12 @@ int m2sdr_reset_datapath(struct m2sdr_dev *dev)
     m2sdr_reset_keep_error(m2sdr_set_rx_header(dev, false, false), &status);
     m2sdr_reset_keep_error(m2sdr_set_tx_header(dev, false), &status);
     m2sdr_reset_keep_error(m2sdr_set_bitmode(dev, false), &status);
+    {
+        /* Back to legacy RX frames (VRT off, 1022-word frames) on gateware with VRT. */
+        int rc = m2sdr_set_rx_vrt(dev, false, 0, 0);
+        if (rc != M2SDR_ERR_UNSUPPORTED)
+            m2sdr_reset_keep_error(rc, &status);
+    }
 
     return status;
 }

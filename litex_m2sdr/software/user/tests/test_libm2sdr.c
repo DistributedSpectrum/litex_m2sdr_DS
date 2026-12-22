@@ -834,8 +834,66 @@ static int test_transport_helpers(void)
     return 0;
 }
 
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+/* A packet as the --with-rx-vrt gateware lays it out (gateware/vrt.py VRTRXFramer). */
+static int test_vrt_parse(void)
+{
+    static uint8_t buf[8192];
+    struct m2sdr_vrt_packet pkt;
+    int16_t iq[4];
+    unsigned words = 8192 / 4;
+
+    memset(buf, 0, sizeof(buf));
+    put_be32(buf + 0, (1u << 28) | (1u << 27) | (1u << 26) | (1u << 22) | (2u << 20) | (5u << 16) | words);
+    put_be32(buf + 4, 0x4d325644u);
+    put_be32(buf + 8, M2SDR_VRT_OUI_DS);
+    put_be32(buf + 12, M2SDR_VRT_CLASS_SC16);
+    put_be32(buf + 16, 1800000003u);
+    put_be32(buf + 20, 0x74u);          /* TSF = 0x74_6a52_8800 = 500000000000 ps. */
+    put_be32(buf + 24, 0x6a528800u);
+    put_be32(buf + 28, 0x7fff8000u);    /* I = 32767, Q = -32768. */
+    put_be32(buf + 32, 0x0001fffeu);    /* I = 1, Q = -2. */
+    /* Trailer: enables 31, 30, 29, 24; Calibrated Time, Valid Data, Sample Loss set; no lock. */
+    put_be32(buf + 8192 - 4, (1u << 31) | (1u << 30) | (1u << 29) | (1u << 24) | (1u << 19) | (1u << 18) | (1u << 12));
+
+    if (m2sdr_vrt_parse(buf, sizeof(buf), &pkt) != M2SDR_ERR_OK)
+        return 1;
+    if (pkt.packet_type != 1 || pkt.packet_count != 5 || pkt.size_words != words ||
+        pkt.tsi_type != 1 || pkt.tsf_type != 2 || pkt.stream_id != 0x4d325644u ||
+        pkt.class_oui != M2SDR_VRT_OUI_DS || pkt.class_codes != M2SDR_VRT_CLASS_SC16 ||
+        pkt.tsi != 1800000003u || pkt.tsf != 500000000000ull ||
+        pkt.payload_words != M2SDR_VRT_PAYLOAD_WORDS || pkt.payload != (const uint32_t *)(buf + 28) ||
+        !pkt.calibrated || !pkt.valid_data || pkt.ref_lock || !pkt.sample_loss)
+        return 1;
+    m2sdr_vrt_payload_to_sc16(pkt.payload, 2, iq);
+    if (iq[0] != 32767 || iq[1] != -32768 || iq[2] != 1 || iq[3] != -2)
+        return 1;
+    /* A legacy buffer (sync word first) and a short buffer are refused. */
+    memset(buf, 0xa5, 8);
+    buf[0] = 0xa5; buf[1] = 0x5a;
+    if (m2sdr_vrt_parse(buf, sizeof(buf), &pkt) != M2SDR_ERR_INVAL)
+        return 1;
+    if (m2sdr_vrt_parse(buf, 16, &pkt) != M2SDR_ERR_INVAL)
+        return 1;
+    /* Without the RX VRT feature the CSR calls are refused before touching the device. */
+    if (m2sdr_set_rx_vrt(NULL, true, 0, 0) != M2SDR_ERR_INVAL ||
+        m2sdr_m2_gpio_set(NULL, M2SDR_M2_GPIO_GPIO4, M2SDR_M2_GPIO_HIGH) != M2SDR_ERR_INVAL)
+        return 1;
+    if (strcmp(m2sdr_m2_gpio_name(M2SDR_M2_GPIO_GPIO5), "gpio5") != 0 || m2sdr_m2_gpio_name(7) != NULL)
+        return 1;
+    return 0;
+}
+
 int main(void)
 {
+    if (test_vrt_parse() != 0) {
+        fprintf(stderr, "test_vrt_parse failed\n");
+        return 1;
+    }
     if (test_parse_identifier_invalid_ports() != 0) {
         fprintf(stderr, "test_parse_identifier_invalid_ports failed\n");
         return 1;

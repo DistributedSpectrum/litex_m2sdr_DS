@@ -1278,6 +1278,272 @@ static int gps_pps_bypass(const char *arg)
     return 0;
 }
 
+/* M.2 breakout GPIO -------------------------------------------------------------------------------*/
+
+static const char *m2_gpio_mode_str(enum m2sdr_m2_gpio_mode mode)
+{
+    switch (mode) {
+    case M2SDR_M2_GPIO_LOW:      return "low";
+    case M2SDR_M2_GPIO_HIGH:     return "high";
+    case M2SDR_M2_GPIO_FUNCTION: return "function";
+    default:                     return "input";
+    }
+}
+
+static const char *m2_gpio_function_str(unsigned pin)
+{
+    switch (pin) {
+    case M2SDR_M2_GPIO_PPS_IN:  return "GPS timepulse in (J3.3)";
+    case M2SDR_M2_GPIO_PPS_OUT: return "PPS out to Jetson (J4.1); function = forward PPS_IN";
+    case M2SDR_M2_GPIO_GPIO1:   return "GPS EXTINT (J3.2), Jetson J4.5";
+    case M2SDR_M2_GPIO_GPIO2:   return "GPS UART TX -> FPGA (J7.3)";
+    case M2SDR_M2_GPIO_GPIO3:   return "FPGA -> GPS UART RX (J7.2); function = UART TX";
+    case M2SDR_M2_GPIO_GPIO4:   return "spare (J5.5)";
+    case M2SDR_M2_GPIO_GPIO5:   return "spare (J5.3)";
+    default:                    return "";
+    }
+}
+
+static int m2_gpio_cmd(const char *pin_arg, const char *mode_arg)
+{
+    struct m2sdr_dev *conn = m2sdr_open_dev();
+    struct m2sdr_m2_gpio_state st;
+    int rc;
+
+    if (pin_arg) {
+        unsigned pin = M2SDR_M2_GPIO_COUNT;
+        enum m2sdr_m2_gpio_mode mode;
+        for (unsigned i = 0; i < M2SDR_M2_GPIO_COUNT; i++)
+            if (!strcmp(pin_arg, m2sdr_m2_gpio_name(i)))
+                pin = i;
+        if (pin == M2SDR_M2_GPIO_COUNT) {
+            char *end = NULL;
+            unsigned long v = strtoul(pin_arg, &end, 0);
+            if (end && *end == '\0' && v < M2SDR_M2_GPIO_COUNT)
+                pin = (unsigned)v;
+        }
+        if (pin == M2SDR_M2_GPIO_COUNT) {
+            fprintf(stderr, "m2-gpio: unknown pin '%s' (pps_in, pps_out, gpio1..gpio5 or 0..6)\n", pin_arg);
+            m2sdr_close_dev(conn);
+            return 1;
+        }
+        if (!strcmp(mode_arg, "input") || !strcmp(mode_arg, "in") || !strcmp(mode_arg, "z"))
+            mode = M2SDR_M2_GPIO_INPUT;
+        else if (!strcmp(mode_arg, "low") || !strcmp(mode_arg, "0"))
+            mode = M2SDR_M2_GPIO_LOW;
+        else if (!strcmp(mode_arg, "high") || !strcmp(mode_arg, "1"))
+            mode = M2SDR_M2_GPIO_HIGH;
+        else if (!strcmp(mode_arg, "function") || !strcmp(mode_arg, "func"))
+            mode = M2SDR_M2_GPIO_FUNCTION;
+        else {
+            fprintf(stderr, "m2-gpio: unknown mode '%s' (input, low, high, function)\n", mode_arg);
+            m2sdr_close_dev(conn);
+            return 1;
+        }
+        rc = m2sdr_m2_gpio_set(conn, (enum m2sdr_m2_gpio_pin)pin, mode);
+        if (rc != M2SDR_ERR_OK) {
+            fprintf(stderr, "m2-gpio: %s%s\n", m2sdr_strerror(rc),
+                    (rc == M2SDR_ERR_INVAL && mode == M2SDR_M2_GPIO_FUNCTION) ?
+                    " (only pps_out and gpio3 have an output function)" : "");
+            m2sdr_close_dev(conn);
+            return 1;
+        }
+    }
+
+    rc = m2sdr_m2_gpio_get(conn, &st);
+    m2sdr_close_dev(conn);
+    if (rc != M2SDR_ERR_OK) {
+        fprintf(stderr, "m2-gpio: %s\n", m2sdr_strerror(rc));
+        return 1;
+    }
+    printf("%-8s %-9s %-5s %s\n", "pin", "mode", "level", "connection");
+    for (unsigned i = 0; i < M2SDR_M2_GPIO_COUNT; i++)
+        printf("%-8s %-9s %-5u %s\n", m2sdr_m2_gpio_name(i), m2_gpio_mode_str(m2sdr_m2_gpio_mode_of(&st, i)),
+               (st.in >> i) & 1u, m2_gpio_function_str(i));
+    return 0;
+}
+
+/* VITA 49.2 RX ------------------------------------------------------------------------------------*/
+
+static void vrt_print_status(const struct m2sdr_vrt_rx_status *st)
+{
+    printf("VRT framing    : %s, stream ID 0x%08x, class OUI 0x%06x codes 0x%08x\n",
+           st->enabled ? "on" : "off", st->stream_id, st->class_oui, st->class_codes);
+    printf("GPS time       : UTC %s, PPS record %s, rate %s/%s (%u cycles/s), second %u\n",
+           st->utc_valid ? "valid" : "invalid", st->pps_record ? "yes" : "no",
+           st->rate_valid ? "valid" : "invalid", st->rate_ok ? "stable" : "unstable",
+           st->rate_cycles, st->second);
+    printf("               : %u PPS records, %u epoch jumps, offset %u cycles\n",
+           st->pps_updates, st->epoch_jumps, st->offset_cycles);
+    printf("Packets        : %u sent, %u with sample loss, %u uncalibrated\n",
+           st->packets, st->sample_loss, st->uncalibrated);
+    printf("Last packet    : TSI %u TSF %" PRIu64 " ps\n", st->last_tsi, st->last_tsf);
+}
+
+static int vrt_status_cmd(void)
+{
+    struct m2sdr_dev *conn = m2sdr_open_dev();
+    struct m2sdr_vrt_rx_status st;
+    int rc = m2sdr_get_rx_vrt_status(conn, &st);
+    m2sdr_close_dev(conn);
+    if (rc != M2SDR_ERR_OK) {
+        fprintf(stderr, "vrt-status: %s\n", m2sdr_strerror(rc));
+        return 1;
+    }
+    vrt_print_status(&st);
+    return 0;
+}
+
+static int vrt_enable_cmd(const char *arg, const char *stream_arg)
+{
+    bool on;
+    uint32_t stream_id = stream_arg ? (uint32_t)strtoul(stream_arg, NULL, 0) : 0;
+    if (!strcmp(arg, "on") || !strcmp(arg, "1"))
+        on = true;
+    else if (!strcmp(arg, "off") || !strcmp(arg, "0"))
+        on = false;
+    else {
+        fprintf(stderr, "vrt-enable: expected on or off, got '%s'\n", arg);
+        return 1;
+    }
+    struct m2sdr_dev *conn = m2sdr_open_dev();
+    int rc = m2sdr_set_rx_vrt(conn, on, stream_id, 0);
+    m2sdr_close_dev(conn);
+    if (rc != M2SDR_ERR_OK) {
+        fprintf(stderr, "vrt-enable: %s\n", m2sdr_strerror(rc));
+        return 1;
+    }
+    printf("VRT RX framing %s\n", on ? "on: each 8 KiB RX buffer is one VITA 49.2 packet (enable the RX header to see it)"
+                                     : "off: legacy RX header");
+    return 0;
+}
+
+/* Stream N RX buffers as VITA 49.2 packets and check them: header fields, packet count sequence,
+ * time continuity between packets, and the packet time against the host clock (host minus packet
+ * = DMA + host latency + host clock error; with the host on NTP/PTP it is a few ms). */
+static int vrt_check_cmd(unsigned count, bool verbose, const char *out_path, bool headers_only)
+{
+    struct m2sdr_dev *conn = m2sdr_open_dev();
+    struct m2sdr_sync_params params;
+    struct m2sdr_vrt_rx_status st;
+    unsigned samples = m2sdr_bytes_to_samples(M2SDR_FORMAT_SC16_Q11, M2SDR_BUFFER_BYTES);
+    uint8_t *buf = malloc(M2SDR_BUFFER_BYTES);
+    unsigned bad = 0, seq_err = 0, loss = 0, uncal = 0, step_err = 0, n = 0;
+    double lat_min = 1e9, lat_max = -1e9, lat_sum = 0;
+    /* Packet times in integer picoseconds since the epoch (a double has only ~0.4 us of
+     * resolution at 1.8e9 s, too coarse to check steps exactly). */
+    int64_t prev_ps = 0, step0 = 0;
+    int prev_count = -1;
+    int rc, ret = 1;
+    FILE *out_file = NULL;
+
+    if (!buf)
+        goto out;
+    /* Optional capture: whole packets, or with headers_only the 7 prologue words and the trailer
+     * (32 bytes a packet), exactly as received (big-endian VRT words). */
+    if (out_path) {
+        out_file = fopen(out_path, "wb");
+        if (!out_file) {
+            perror(out_path);
+            goto out;
+        }
+        setvbuf(out_file, NULL, _IOFBF, 16 << 20);
+    }
+    rc = m2sdr_set_rx_vrt(conn, true, 0x4d325644u /* "M2VD" */, 0);
+    if (rc != M2SDR_ERR_OK) {
+        fprintf(stderr, "vrt-check: %s\n", m2sdr_strerror(rc));
+        goto out;
+    }
+    m2sdr_set_rx_start_pps_aligned(conn, false); /* Start now; unsupported is fine. */
+    m2sdr_sync_params_init(&params);
+    params.direction        = M2SDR_RX;
+    params.format           = M2SDR_FORMAT_SC16_Q11;
+    params.buffer_size      = samples;
+    params.rx_header_enable = true;
+    params.rx_strip_header  = false;
+    rc = m2sdr_sync_config_ex(conn, &params);
+    if (rc != M2SDR_ERR_OK) {
+        fprintf(stderr, "vrt-check: m2sdr_sync_config_ex: %s\n", m2sdr_strerror(rc));
+        goto off;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        struct m2sdr_vrt_packet pkt;
+        struct timespec now;
+        rc = m2sdr_sync_rx(conn, buf, samples, NULL, 1000);
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (rc != M2SDR_ERR_OK) {
+            fprintf(stderr, "vrt-check: m2sdr_sync_rx: %s\n", m2sdr_strerror(rc));
+            break;
+        }
+        n++;
+        if (out_file) {
+            size_t ok = headers_only ?
+                fwrite(buf, 1, 7 * 4, out_file) + fwrite(buf + M2SDR_BUFFER_BYTES - 4, 1, 4, out_file) :
+                fwrite(buf, 1, M2SDR_BUFFER_BYTES, out_file);
+            if (ok != (headers_only ? 32u : (size_t)M2SDR_BUFFER_BYTES)) {
+                perror(out_path);
+                break;
+            }
+        }
+        if (m2sdr_vrt_parse(buf, M2SDR_BUFFER_BYTES, &pkt) != M2SDR_ERR_OK ||
+            pkt.size_words != M2SDR_VRT_BUFFER_WORDS || pkt.tsi_type != 1 || pkt.tsf_type != 2 ||
+            pkt.tsf >= 1000000000000ull) {
+            bad++;
+            if (verbose || bad <= 4)
+                fprintf(stderr, "packet %u: not a VRT packet (header 0x%08x)\n", i,
+                        m2sdr_vrt_parse(buf, M2SDR_BUFFER_BYTES, &pkt) == M2SDR_ERR_OK ? pkt.header :
+                        (unsigned)((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]));
+            prev_count = -1;
+            continue;
+        }
+        int64_t t_ps = (int64_t)pkt.tsi * 1000000000000ll + (int64_t)pkt.tsf;
+        double lat = (double)((int64_t)now.tv_sec - (int64_t)pkt.tsi) +
+                     ((double)now.tv_nsec * 1e3 - (double)pkt.tsf) * 1e-12;
+        if (prev_count >= 0 && (unsigned)((prev_count + 1) & 0xf) != pkt.packet_count)
+            seq_err++;
+        if (prev_count >= 0) {
+            int64_t step = t_ps - prev_ps;
+            /* The step is the packet length in sample-clock periods converted with the period
+             * measured each GPS second, so it may move by a few ps from one second to the next. */
+            if (step0 == 0 && !pkt.sample_loss)
+                step0 = step;
+            else if (step0 != 0 && !pkt.sample_loss && llabs(step - step0) > 2000)
+                step_err++;
+        }
+        loss  += pkt.sample_loss;
+        uncal += !pkt.calibrated;
+        if (lat < lat_min) lat_min = lat;
+        if (lat > lat_max) lat_max = lat;
+        lat_sum += lat;
+        if (verbose)
+            printf("#%-2u TSI %u TSF %012" PRIu64 " ps cal %d lock %d loss %d host-pkt %.3f ms\n",
+                   pkt.packet_count, pkt.tsi, pkt.tsf, pkt.calibrated, pkt.ref_lock, pkt.sample_loss,
+                   lat * 1e3);
+        prev_ps = t_ps;
+        prev_count = (int)pkt.packet_count;
+    }
+    m2sdr_stream_release(conn, M2SDR_RX);
+    if (m2sdr_get_rx_vrt_status(conn, &st) == M2SDR_ERR_OK)
+        vrt_print_status(&st);
+    printf("vrt-check: %u buffers, %u not VRT, %u count gaps, %u time steps off, %u sample loss, %u uncalibrated\n",
+           n, bad, seq_err, step_err, loss, uncal);
+    if (n > bad)
+        printf("vrt-check: packet step %.6f us; host minus packet time min %.3f / mean %.3f / max %.3f ms\n",
+               (double)step0 * 1e-6, lat_min * 1e3, lat_sum / (n - bad) * 1e3, lat_max * 1e3);
+    ret = (n == count && bad == 0 && step_err == 0) ? 0 : 1;
+off:
+    m2sdr_set_rx_vrt(conn, false, 0, 0);
+    m2sdr_set_rx_header(conn, false, false);
+out:
+    if (out_file && fclose(out_file) != 0) {
+        perror(out_path);
+        ret = 1;
+    }
+    free(buf);
+    m2sdr_close_dev(conn);
+    return ret;
+}
+
 static void info(void)
 {
     unsigned char soc_identifier[256];
@@ -4340,6 +4606,15 @@ static void help(void)
            "      Show the GPS time input (gateware built with --with-gps).\n"
            "  gps-pps-bypass on|off\n"
            "      Ignore (on) or use (off) the GPS PPS pin for board time.\n"
+           "  m2-gpio [PIN MODE]\n"
+           "      Show the M.2 breakout pins, or set PIN (pps_in, pps_out, gpio1..gpio5) to input, low, high\n"
+           "      or function (gateware built with --with-m2-gpio).\n"
+           "  vrt-status\n"
+           "      Show VITA 49.2 RX framing and its GPS time (gateware built with --with-rx-vrt).\n"
+           "  vrt-enable on|off [STREAM_ID]\n"
+           "      Turn VITA 49.2 RX framing on or off.\n"
+           "  vrt-check [N] [verbose] [headers] [FILE]\n"
+           "      Stream N (default 2000) RX buffers as VITA 49.2 packets and check them against the host clock.\n"
            "  agc-status\n"
            "      Show RF_EN_AGC pin state and FPGA AGC saturation counters.\n"
            "  agc-counter DETECTOR THRESHOLD [enable|disable]\n"
@@ -4635,6 +4910,42 @@ int main(int argc, char **argv)
             return 1;
         }
         return gps_pps_bypass(argv[optind++]);
+    }
+    else if (cmd_is(cmd, "m2_gpio", "m2-gpio")) {
+        if (have_args(optind, argc, 2))
+            return m2_gpio_cmd(argv[optind], argv[optind + 1]);
+        if (have_args(optind, argc, 1)) {
+            fprintf(stderr, "m2-gpio: expected PIN MODE\n");
+            return 1;
+        }
+        return m2_gpio_cmd(NULL, NULL);
+    }
+    else if (cmd_is(cmd, "vrt_status", "vrt-status"))
+        return vrt_status_cmd();
+    else if (cmd_is(cmd, "vrt_enable", "vrt-enable")) {
+        if (!have_args(optind, argc, 1)) {
+            fprintf(stderr, "vrt-enable: expected on or off\n");
+            return 1;
+        }
+        return vrt_enable_cmd(argv[optind], have_args(optind, argc, 2) ? argv[optind + 1] : NULL);
+    }
+    else if (cmd_is(cmd, "vrt_check", "vrt-check")) {
+        unsigned count = 2000;
+        bool verbose = false, headers_only = false;
+        const char *out_path = NULL;
+        for (; optind < argc; optind++) {
+            char *end;
+            unsigned long v = strtoul(argv[optind], &end, 0);
+            if (!strcmp(argv[optind], "verbose"))
+                verbose = true;
+            else if (!strcmp(argv[optind], "headers"))
+                headers_only = true;
+            else if (*argv[optind] && !*end)
+                count = (unsigned)v;
+            else
+                out_path = argv[optind];
+        }
+        return vrt_check_cmd(count ? count : 1, verbose, out_path, headers_only);
     }
 
     /* PTP cmds. */

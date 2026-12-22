@@ -13,7 +13,7 @@ from litex.soc.interconnect.csr import *
 # Distributed Spectrum gateware release, readable at runtime (capability gateware_version; libm2sdr
 # m2sdr_get_gateware_version()). Every change that ships bumps the patch number only; major.minor
 # stay put. Images built before this register existed read 0 there.
-GATEWARE_VERSION = "1.1.0"
+GATEWARE_VERSION = "1.1.1"
 
 def gateware_version_word(version_str):
     """major.minor.patch -> (major << 16) | (minor << 8) | patch (compares as an integer)."""
@@ -46,6 +46,9 @@ class Capability(LiteXModule):
         rx_gain_tag=0,
         # GPS time input.
         gps=0,
+        # M.2 breakout GPIO / VITA 49.2 RX framing.
+        m2_gpio=0,
+        rx_vrt=0,
         # Gateware release and build provenance.
         gateware_version_str = GATEWARE_VERSION,
         git_hash             = 0,
@@ -80,6 +83,10 @@ class Capability(LiteXModule):
                 description="RX header gain tag (AD9361 CTRL_OUT gain index per frame, HEADER rx_gain_tag CSRs) is present."),
             CSRField("gps", size=1, offset=11, reset=int(gps),
                 description="GPS time input (UBX-NAV-TIMEUTC UART + qualified PPS -> board time sync, GPS CSRs) is present."),
+            CSRField("m2_gpio", size=1, offset=12, reset=int(m2_gpio),
+                description="M.2 breakout GPIO (PPS_IN, PPS_OUT, Synchro_GPIO1-5 as host tristate GPIO, M2_GPIO CSRs) is present."),
+            CSRField("rx_vrt", size=1, offset=13, reset=int(rx_vrt),
+                description="VITA 49.2 RX framing with GPS UTC TSI/TSF (VRT_RX CSRs) is present."),
             # Reserved bits for future features.
         ], description="Hardware feature presence bitfield.")
 
