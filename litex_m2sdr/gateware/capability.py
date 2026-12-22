@@ -181,7 +181,7 @@ class DSRegisters(LiteXModule):
 
     They used to be appended to the capability and header blocks, at addresses upstream LiteX-M2SDR
     then gave to other registers (flash image size, board, chains, TX gating). Nothing of ours is
-    appended to an upstream block any more: see the CSR locations 46-49 in litex_m2sdr.py.
+    appended to an upstream block any more: see the CSR locations 45-49 in litex_m2sdr.py.
     Append only: the addresses of the existing registers do not move. Images without the block read
     0 here, which software takes as "unversioned".
 

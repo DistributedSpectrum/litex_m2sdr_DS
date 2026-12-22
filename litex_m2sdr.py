@@ -299,8 +299,9 @@ class BaseSoC(SoCMini):
         # Time.
         "time_gen"         : 17,
 
-        # Distributed Spectrum blocks: 46-49, free in upstream LiteX-M2SDR (which keeps 50-56 and
-        # 60-63 for the boards, 57-59 for extra PCIe DMA channels; 45 is left to the automatic ones).
+        # Distributed Spectrum blocks: 45-49, free in upstream LiteX-M2SDR (which keeps 50-56 and
+        # 60-63 for the boards, 57-59 for extra PCIe DMA channels).
+        "pps_in"           : 45,
         "vrt_rx"           : 46,
         "ds"               : 47,
         "gps"              : 48,
@@ -311,6 +312,7 @@ class BaseSoC(SoCMini):
         "pcie_msi"         : 11,
         "pcie_dma0"        : 12,
         "ptm_requester"    : 34,
+        "pcie_endpoint"    : 42, # Where the automatic allocation puts it upstream.
 
         # Eth.
         "eth_phy"          : 14,
@@ -1016,6 +1018,7 @@ class BaseSoC(SoCMini):
             self.pps_in.add_cycle_latch(self.ad9361.rx_timestamp, cd="rfic", name="rfic")
         self.ad9361.add_prbs()
         self.ad9361.add_agc()
+        self.ad9361.add_active_settings()
 
         # TX/RX Header Extracter/Inserter ----------------------------------------------------------
 

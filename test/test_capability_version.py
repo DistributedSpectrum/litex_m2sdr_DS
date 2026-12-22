@@ -78,8 +78,8 @@ def test_ds_csr_locations_are_free_upstream():
     BaseSoC = load_base_soc()
     # Upstream: SoC 0-44, boards 50-56 and 60-63, extra PCIe DMA channels 57-59.
     csr_map = BaseSoC.csr_map
-    assert {n: csr_map[n] for n in ("vrt_rx", "ds", "gps", "m2_gpio")} == {
-        "vrt_rx": 46, "ds": 47, "gps": 48, "m2_gpio": 49}
+    assert {n: csr_map[n] for n in ("pps_in", "vrt_rx", "ds", "gps", "m2_gpio")} == {
+        "pps_in": 45, "vrt_rx": 46, "ds": 47, "gps": 48, "m2_gpio": 49}
     assert len(set(csr_map.values())) == len(csr_map)
 
 def test_kernel_header_matches_the_soc():
