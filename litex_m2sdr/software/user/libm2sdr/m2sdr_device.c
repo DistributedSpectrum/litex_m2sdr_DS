@@ -2762,6 +2762,20 @@ static int m2sdr_set_header_frame_cycles(struct m2sdr_dev *dev, uint32_t addr, b
         }
     }
 #endif
+#if defined(CSR_VRT_RX_BASE)
+    /* VITA 49.2 framing: m2sdr_set_rx_vrt() owns the frame length (the packet prologue and trailer
+     * take more words than the header). */
+    if (rx) {
+        struct m2sdr_capabilities caps;
+        uint32_t control = 0;
+        if (m2sdr_get_capabilities(dev, &caps) == M2SDR_ERR_OK && (caps.features & M2SDR_FEATURE_RX_VRT)) {
+            if (m2sdr_reg_read(dev, CSR_VRT_RX_CONTROL_ADDR, &control) != 0)
+                return M2SDR_ERR_IO;
+            if (control & (1u << CSR_VRT_RX_CONTROL_ENABLE_OFFSET))
+                return M2SDR_ERR_OK;
+        }
+    }
+#endif
     if (buf_size / word_bytes <= header_words)
         return M2SDR_ERR_RANGE;
     return m2sdr_reg_write(dev, addr, (uint32_t)(buf_size / word_bytes - header_words)) != 0 ?
