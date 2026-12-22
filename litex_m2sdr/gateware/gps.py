@@ -241,11 +241,16 @@ class UBXTimeUTCDecoder(LiteXModule):
             )
         ]
 
-        # Stage 2: epoch.
+        # Stage 2: epoch. The unsigned part goes through its own 40-bit signal: summed directly
+        # with the signed rounding term, Migen emits $signed({1'd0, (days*86400 + sod)}), and a
+        # Verilog concatenation sizes its contents to their own 17 bits, so the hardware epoch
+        # wrapped modulo 2**17 (the Python simulator, with unbounded integers, did not).
+        s2_base = Signal(40)
+        self.comb += s2_base.eq(s1_days*86400 + s1_sod)
         self.sync += [
             self.decoded.eq(s1_valid),
             If(s1_valid,
-                self.epoch.eq(s1_days*86400 + s1_sod + s1_round),
+                self.epoch.eq(s2_base + s1_round),
                 self.utc_valid.eq(s1_utc),
                 self.t_acc.eq(p_tacc),
                 self.nano.eq(p_nano),
@@ -455,6 +460,21 @@ class GPSTime(LiteXModule):
         counter(self._pps_rejected, enable & pps_rejected)
         counter(self._sync_count,   do_sync)
         counter(self._pps_no_utc,   enable & pps_pulse & ~pending)
+
+        # Outputs for other gateware (sys): the qualified PPS after the bypass, and the decode it
+        # consumes (a valid decode since the last PPS and its UTC seconds, which label the second
+        # that PPS started). On the cycle pps_pulse is high, pending/epoch still describe the
+        # second that ends there (pending clears on the next cycle). See VRTGPSTime.
+        self.pps_pulse = Signal()
+        self.pending   = Signal()
+        self.epoch     = Signal(40)
+        self.pps_alive = Signal()
+        self.comb += [
+            self.pps_pulse.eq(enable & pps_pulse),
+            self.pending.eq(pending),
+            self.epoch.eq(epoch),
+            self.pps_alive.eq(pps_age != pps_alive_cycles),
+        ]
 
         self.comb += [
             self._status.fields.utc_valid.eq(utc_valid),

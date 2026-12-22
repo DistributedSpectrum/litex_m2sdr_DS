@@ -86,9 +86,11 @@ from litex_m2sdr.gateware.etherbone   import SharedLiteEthEtherbone
 from litex_m2sdr.gateware.led         import StatusLed
 from litex_m2sdr.gateware.measurement import MultiClkMeasurement
 from litex_m2sdr.gateware.gpio        import GPIO
+from litex_m2sdr.gateware.gpio        import M2BreakoutGPIO, M2_GPIO_PPS_IN, M2_GPIO_PPS_OUT, M2_GPIO_GPIO2, M2_GPIO_GPIO3
 from litex_m2sdr.gateware.loopback    import TXRXLoopback
 from litex_m2sdr.gateware.rfic        import RFICDataPacketizer
 from litex_m2sdr.gateware.vrt         import VRTSignalPacketStreamer
+from litex_m2sdr.gateware.vrt         import VRTGPSTime, VRTRXFramer
 from litex_m2sdr.gateware.sata        import (
     SATA_HOST_BUFFER_BASE, SATA_HOST_BUFFER_SIZE, SATAHostBuffer,
     SATADMAMemoryRouter,
@@ -297,6 +299,8 @@ class BaseSoC(SoCMini):
         # Time.
         "time_gen"         : 17,
         "gps"              : 48,
+        "m2_gpio"          : 49,
+        "vrt_rx"           : 50,
 
         # PCIe.
         "pcie_phy"         : 10,
@@ -356,6 +360,8 @@ class BaseSoC(SoCMini):
         pps_input              = "m2",
         pps_forward            = None,
         with_gps               = False, gps_baudrate=115200, gps_rx_only=False,
+        with_m2_gpio           = False,
+        with_rx_vrt            = False,
         with_rfic_oversampling = False,
         with_rfic_rx_timestamp = False,
         with_rx_gain_tag       = True,
@@ -366,6 +372,25 @@ class BaseSoC(SoCMini):
         # PPS input.
         if pps_forward not in (None, "m2"):
             raise ValueError("PPS forward output must be M.2 PPS_OUT (m2).")
+        # The M.2 breakout GPIO block owns every header pin (PPS_IN, PPS_OUT, Synchro_GPIO1-5): the
+        # PPS input and GPS UART go through it, and PPS forwarding is its pps_out function.
+        if with_m2_gpio:
+            if pps_input != "m2":
+                raise ValueError("--with-m2-gpio needs --pps-input=m2 (the PPS comes in through the breakout).")
+            if pps_forward is not None:
+                raise ValueError("--with-m2-gpio forwards the PPS at runtime (m2_gpio func.pps_out): drop --pps-forward.")
+            if gps_rx_only:
+                raise ValueError("--with-m2-gpio leaves every pin high-Z at reset: drop --gps-rx-only.")
+        # VITA 49.2 RX framing: GPS UTC from per-word rfic_clk stamps, stored and forwarded per
+        # frame by the RX header's gain-tag framer.
+        if with_rx_vrt:
+            if not (with_pcie and with_gps):
+                raise ValueError("--with-rx-vrt needs --with-pcie and --with-gps.")
+            if with_rfic_oversampling:
+                raise ValueError("--with-rx-vrt is not supported with --with-rfic-oversampling.")
+            if not with_rx_gain_tag:
+                raise ValueError("--with-rx-vrt needs the RX gain tag framer (drop --no-with-rx-gain-tag).")
+            with_rfic_rx_timestamp = True
 
         if with_pcie_ptm and not with_pcie:
             raise ValueError("PCIe PTM requires PCIe to be enabled")
@@ -494,6 +519,10 @@ class BaseSoC(SoCMini):
             # GPS time input.
             gps               = with_gps,
 
+            # M.2 breakout GPIO / VITA 49.2 RX framing.
+            m2_gpio           = with_m2_gpio,
+            rx_vrt            = with_rx_vrt,
+
             # Board.
             variant        = variant,
             jtagbone       = with_jtagbone,
@@ -542,15 +571,24 @@ class BaseSoC(SoCMini):
 
         # PPS Generator ----------------------------------------------------------------------------
 
-        if pps_input == "m2":
+        if with_m2_gpio:
+            # Every breakout header pin is a host tristate GPIO (all inputs at reset); the PPS
+            # input is the PPS_IN pin's input buffer, whatever the host does with the pin.
+            self.m2_gpio = M2BreakoutGPIO(platform.request("m2_gpio"))
+            pps_pad = Signal()
+            self.comb += pps_pad.eq(self.m2_gpio.i[M2_GPIO_PPS_IN])
+        elif pps_input == "m2":
             pps_pad = platform.request("pps_in")
         else:
             pps_pad = platform.request(f"pps_in_{pps_input}")
         self.pps_in = PPSInput(pps_pad, time=self.time_gen.time)
 
         # Forward the external PPS to M.2 PPS_OUT (pin 24), e.g. to a host PPS GPIO, straight from
-        # the input pad: IBUF -> OBUF, a few ns and no clock quantization.
-        if pps_forward is not None:
+        # the input pad: IBUF -> OBUF, a few ns and no clock quantization. With the breakout GPIO
+        # block this is PPS_OUT's output function (m2_gpio func.pps_out, off at reset).
+        if with_m2_gpio:
+            self.comb += self.m2_gpio.func_o[M2_GPIO_PPS_OUT].eq(pps_pad)
+        elif pps_forward is not None:
             self.comb += platform.request(f"pps_out_{pps_forward}").eq(pps_pad)
 
         # GPS Time ---------------------------------------------------------------------------------
@@ -558,10 +596,20 @@ class BaseSoC(SoCMini):
         # GPS UART (UBX-NAV-TIMEUTC) + qualified PPS -> board time in UTC (see gateware/gps.py). The
         # PPS is the same pad as pps_in; the UART is on the M.2 breakout's Synchro_GPIO2/3.
         if with_gps:
-            self.gps = GPSTime(
+            if with_m2_gpio:
+                # UART through the breakout GPIO block: GPS TX on Synchro_GPIO2 (always an input
+                # function), FPGA TX on Synchro_GPIO3 (its output function, m2_gpio func.gpio3).
+                gps_uart_pads = Record([("rx", 1), ("tx", 1)])
+                self.comb += [
+                    gps_uart_pads.rx.eq(self.m2_gpio.i[M2_GPIO_GPIO2]),
+                    self.m2_gpio.func_o[M2_GPIO_GPIO3].eq(gps_uart_pads.tx),
+                ]
+            else:
                 # rx_only: the FPGA -> GPS line is not requested, so no M.2 pin is driven and the
                 # image is safe to load without the breakout (the F9P is provisioned over USB).
-                uart_pads    = platform.request("gps_uart_rx" if gps_rx_only else "gps_uart"),
+                gps_uart_pads = platform.request("gps_uart_rx" if gps_rx_only else "gps_uart")
+            self.gps = GPSTime(
+                uart_pads    = gps_uart_pads,
                 pps_pad      = pps_pad,
                 time_gen     = self.time_gen,
                 sys_clk_freq = sys_clk_freq,
@@ -972,6 +1020,8 @@ class BaseSoC(SoCMini):
         self.header = TXRXHeader(
             data_width       = 128 if with_rfic_oversampling else 64,
             with_rx_gain_tag = with_rx_gain_tag,
+            # VITA 49.2 framing stamps frames with the first word's rfic_clk cycle.
+            with_rx_sink_timestamp = with_rx_vrt,
         )
         # Timed-TX gate: feed the FPGA time so the TX header extractor holds each frame until
         # its air-time (header timestamp) and drops too-late frames (see gateware/header.py).
@@ -989,7 +1039,9 @@ class BaseSoC(SoCMini):
         self.txrx_loopback = TXRXLoopback(
             data_width     = 128 if with_rfic_oversampling else 64,
             with_csr       = True,
-            rx_description = rx_layout(64, with_gain=True) if with_rx_gain_tag else None,
+            rx_description = rx_layout(64,
+                with_timestamp = with_rx_vrt,
+                with_gain      = True) if with_rx_gain_tag else None,
         )
 
         # Header TX -> Loopback.
@@ -1046,6 +1098,27 @@ class BaseSoC(SoCMini):
 
         # RX: Header -> Crossbar -> Comms.
         # --------------------------------
+        rx_header_source = self.header.rx.source
+        if with_rx_vrt:
+            # VITA 49.2: the header inserter stamps each frame with its first word's rfic_clk
+            # cycle (sink_stamp) and the framer rewrites the frame as one packet, TSI/TSF in GPS
+            # UTC (see gateware/vrt.py). Off at reset (vrt_rx_control.enable): legacy frames.
+            vrt_time = VRTGPSTime(
+                pps         = self.gps.pps_pulse,
+                pps_cycles  = self.pps_in.rfic_cycles,
+                utc_pending = self.gps.pending,
+                utc_epoch   = self.gps.epoch,
+            )
+            self.vrt_rx = VRTRXFramer(vrt_time)
+            self.comb += [
+                self.header.rx.sink_stamp.eq(self.vrt_rx.enable),
+                self.header.rx.source.connect(self.vrt_rx.sink),
+                self.vrt_rx.reset.eq(self.header.rx.reset),
+                self.vrt_rx.frame_cycles.eq(self.header.rx.frame_cycles),
+                # sc16 items are byte-swapped to network order; sc8 bytes already are.
+                self.vrt_rx.item16.eq(self.ad9361._bitmode.fields.mode == 0),
+            ]
+            rx_header_source = self.vrt_rx.source
         if with_sata:
             # Keep the normal host RX path active while optionally duplicating
             # each accepted word into the SATA recorder.  The small mux also
@@ -1058,7 +1131,7 @@ class BaseSoC(SoCMini):
                     self.sata_rx_streamer.tap.storage &
                     (self.crossbar.demux.sel != crossbar_sata_port)
                 ),
-                self.header.rx.source.connect(self.sata_rx_tap.sink),
+                rx_header_source.connect(self.sata_rx_tap.sink),
                 self.sata_rx_tap.source.connect(self.crossbar.demux.sink),
                 self.crossbar.demux.source2.connect(self.sata_rx_mux.sink0),
                 self.sata_rx_tap.tap.connect(self.sata_rx_mux.sink1),
@@ -1067,7 +1140,7 @@ class BaseSoC(SoCMini):
                 self.sata_rx_tap.enable.eq(sata_tap_active),
             ]
         else:
-            self.comb += self.header.rx.source.connect(self.crossbar.demux.sink)
+            self.comb += rx_header_source.connect(self.crossbar.demux.sink)
         if with_pcie:
             self.comb += [
                 self.crossbar.demux.source0.connect(self.pcie_dma0.sink),
@@ -1421,7 +1494,10 @@ class BaseSoC(SoCMini):
           ``self.pcie_dma1``, ...
         - Sample time: with ``with_rfic_rx_timestamp=True``, ``rfic_source`` also carries a
           64-bit ``timestamp`` per word, the rfic_clk cycle count at which the word entered the
-          RX RFIC FIFO (see AD9361RFIC). ``rx_sink`` has no such field: omit it when connecting.
+          RX RFIC FIFO (see AD9361RFIC). ``rx_sink`` has no such field (omit it when connecting),
+          except with ``with_rx_vrt=True``: there the RX header stamps VITA 49.2 packets with it,
+          so processing that changes the word rate must drive ``rx_sink.timestamp`` with the
+          stamp of the input word each output word stands for.
         - RX gain: with ``with_rx_gain_tag=True`` (the default), ``rfic_source`` and ``rx_sink``
           both carry a 9-bit ``gain`` field per word (the AD9361 CTRL_OUT byte, see
           AD9361CtrlOutSampler) that the RX header turns into the per-frame gain tag. Processing
@@ -1435,9 +1511,11 @@ class BaseSoC(SoCMini):
         unchanged. The host digital loopback (``txrx_loopback``) sits on the host side of this
         hook and keeps working on the unprocessed path.
         """
+        # rx_sink only carries the timestamp with --with-rx-vrt (the VITA 49.2 time source).
+        rx_omit = set() if hasattr(rx_sink, "timestamp") else {"timestamp"}
         self.comb += [
             tx_source.connect(rfic_sink),
-            rfic_source.connect(rx_sink, omit={"timestamp"}),
+            rfic_source.connect(rx_sink, omit=rx_omit),
         ]
 
     # SATA -----------------------------------------------------------------------------------------
@@ -1878,6 +1956,10 @@ def main():
         help="With --with-gps: inputs only (GPS UART RX + PPS); the FPGA drives no M.2 breakout pin, so the image is safe without the breakout.")
     parser.add_argument("--pps-forward", default=None, choices=["m2"],
         help="Forward the PPS input to M.2 PPS_OUT (pin 24), e.g. to a host PPS GPIO.")
+    parser.add_argument("--with-m2-gpio", action="store_true",
+        help="M.2 breakout header pins (PPS_IN, PPS_OUT, Synchro_GPIO1-5) as host tristate GPIO, all inputs at reset; PPS forward and GPS UART TX become runtime pin functions.")
+    parser.add_argument("--with-rx-vrt", action="store_true",
+        help="VITA 49.2 RX framing over PCIe (runtime switch) with GPS UTC TSI/TSF from the PPS + UBX time and per-sample rfic_clk stamps. Needs --with-gps.")
 
     # White Rabbit parameters.
     parser.add_argument("--with-white-rabbit",   action="store_true",                        help="Enable White-Rabbit Support.")
@@ -1990,6 +2072,8 @@ def main():
         with_gps      = args.with_gps,
         gps_baudrate  = args.gps_baudrate,
         gps_rx_only   = args.gps_rx_only,
+        with_m2_gpio  = args.with_m2_gpio,
+        with_rx_vrt   = args.with_rx_vrt,
         with_jtagbone = not args.without_jtagbone,
 
         # White Rabbit.
@@ -2064,6 +2148,10 @@ def main():
             r += "_no_rx_gain_tag"
         if args.with_gps:
             r += "_gps_rx" if args.gps_rx_only else "_gps"
+        if args.with_m2_gpio:
+            r += "_m2gpio"
+        if args.with_rx_vrt:
+            r += "_vrt49"
         if args.without_jtagbone:
             r += "_no_jtagbone"
         return r

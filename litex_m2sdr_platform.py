@@ -139,6 +139,9 @@ _io = [
         Subsignal("tx", Pins("M2:NC32")), # M.2 pin 32 / Synchro_GPIO3 / A21.
         IOStandard("LVCMOS33"),
     ),
+    # Every M.2 breakout header pin as tristate GPIO (--with-m2-gpio, gateware/gpio.py
+    # M2BreakoutGPIO, in M2_GPIO_PINS order): PPS_IN, PPS_OUT, Synchro_GPIO1..5.
+    ("m2_gpio", 0, Pins("M2:NC22 M2:NC24 M2:NC28 M2:NC30 M2:NC32 M2:NC34 M2:NC36"), IOStandard("LVCMOS33")),
     # Receive side only (--gps-rx-only): the FPGA drives nothing on the breakout pins.
     ("gps_uart_rx", 0,
         Subsignal("rx", Pins("M2:NC30")), # M.2 pin 30 / Synchro_GPIO2 / A18.

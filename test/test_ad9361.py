@@ -617,16 +617,22 @@ class _SimRXPHY(LiteXModule):
         self.comb += self.source.ia.eq(index)
 
 
-def test_ad9361_rfic_rx_timestamp_counts_rfic_cycles_across_cdc(monkeypatch):
+import pytest
+
+@pytest.mark.parametrize("fifo_stamp_width", [32, 8])
+def test_ad9361_rfic_rx_timestamp_counts_rfic_cycles_across_cdc(monkeypatch, fifo_stamp_width):
     """Verify every RX word reaches sys stamped with the rfic cycle it entered the RX FIFO,
-    despite sys-side stalls (rfic and sys clocked at the 245.76/125 MHz ratio)."""
+    despite sys-side stalls (rfic and sys clocked at the 245.76/125 MHz ratio). The FIFO stores
+    only fifo_stamp_width stamp bits; at 8 they wrap every 256 cycles, several times in the run,
+    and the rebuilt 64-bit stamps must still be exact."""
     period = 4
     monkeypatch.setattr(core, "AD9361PHY", lambda pads: _SimRXPHY(pads, period=period))
     rfic_pads = Record([("rst_n", 1), ("enable", 1), ("txnrx", 1), ("en_agc", 1),
                         ("ctrl", 4), ("stat", 8)])
     spi_pads  = Record([("clk", 1), ("cs_n", 1), ("mosi", 1), ("miso", 1)])
     rfic = core.AD9361RFIC(rfic_pads, spi_pads, sys_clk_freq=125e6,
-        with_rx_fifo=True, rx_fifo_depth=64, with_rx_timestamp=True)
+        with_rx_fifo=True, rx_fifo_depth=64, with_rx_timestamp=True,
+        rx_fifo_timestamp_width=fifo_stamp_width)
     # The RX CDC uses ResetSignal("sys"): give the sim a sys domain with a reset.
     dut = LiteXModule()
     dut.cd_sys = ClockDomain()
@@ -660,3 +666,4 @@ def test_ad9361_rfic_rx_timestamp_counts_rfic_cycles_across_cdc(monkeypatch):
     # PHY valid is registered: word i is presented, and written, at rfic cycle period*(i+1).
     for i, ts in out:
         assert ts == period*(i + 1), (i, ts)
+    assert fifo_stamp_width >= 32 or out[-1][1] > 3*(1 << fifo_stamp_width)

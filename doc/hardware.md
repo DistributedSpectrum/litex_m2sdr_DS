@@ -75,6 +75,76 @@ Provision the F9P over its USB port first: NAV-TIMEUTC on UART1 at 115200 baud (
 
 **PPS bypass.** `m2sdr_gps_set_pps_bypass(dev, true)` (or `m2sdr_util gps-pps-bypass on`) makes the GPS core ignore the PPS pin: no PPS is qualified, latched, counted or used to sync, so the board time free-runs while UBX decoding continues. Use it when the PPS line is missing, noisy or not trusted. It is off after power-up or a reload, survives re-opening the device, and shows in `gps-status`. The `pps_in` CSRs keep watching the pin, so you can still see whether edges arrive. The bladeRF_DS gps_uart image (FPGA v0.19.1) has the same switch (`bladerf_set_gps_pps_bypass()`, `bladeRF-cli set gps_pps_bypass 1`).
 
+## M.2 Breakout GPIO
+
+`--with-m2-gpio` makes every breakout pin a host-controlled tristate GPIO (`gateware/gpio.py` `M2BreakoutGPIO`). It needs `--pps-input=m2` (the default with `--with-gps`) and replaces `--pps-forward`. All pins are 3.3V, behind the carrier's 33 ohm series resistors.
+
+| Pin | M.2 | FPGA | Breakout | Function mode |
+|---|---|---|---|---|
+| `pps_in` | 22 | K18 | J3.3, GPS timepulse | (none) |
+| `pps_out` | 24 | Y18 | J4.1, to the Jetson | Forward `PPS_IN` |
+| `gpio1` | 28 | A19 | J3.2 GPS EXTINT, J4.5 (330 ohm) | (none) |
+| `gpio2` | 30 | A18 | J7.3, GPS UART TX into the FPGA | (none) |
+| `gpio3` | 32 | A21 | J7.2, FPGA to GPS UART RX | GPS UART TX (idle high) |
+| `gpio4` | 34 | A20 | J5.5, spare | (none) |
+| `gpio5` | 36 | B20 | J5.3, spare | (none) |
+
+Every pin is an input (high-Z) after power-up or a reload, so the image is safe on a carrier without the breakout. The level of each pin can always be read. `low` and `high` make the FPGA drive the pin. `function` hands an output pin to the gateware. The PPS and GPS UART receivers watch `pps_in` and `gpio2` in every mode. Do not drive `pps_in`, `gpio1` or `gpio2` while the GPS cable is plugged in: the GPS card drives them too.
+
+```sh
+./m2sdr_util m2-gpio                 # Mode and level of every pin.
+./m2sdr_util m2-gpio gpio4 high      # Drive J5.5 high.
+./m2sdr_util m2-gpio gpio4 low
+./m2sdr_util m2-gpio pps_out function   # Forward the GPS PPS to the Jetson.
+./m2sdr_util m2-gpio gpio4 input     # Release the pin.
+```
+
+libm2sdr: `m2sdr_m2_gpio_set(dev, pin, mode)`, `m2sdr_m2_gpio_get()`, capability `M2SDR_FEATURE_M2_GPIO`.
+
+## VITA 49.2 RX with GPS UTC Time
+
+`--with-rx-vrt` (needs `--with-pcie --with-gps` and the RX gain tag) can format every RX DMA buffer as one VITA 49.2 signal data packet (`gateware/vrt.py`). It is off after power-up, so the legacy 16-byte header stays the default. `m2sdr_set_rx_vrt()` or `m2sdr_util vrt-enable on` turns it on. The RX header must also be enabled.
+
+Each 8192-byte buffer is one packet of 2048 big-endian 32-bit words:
+
+| Word | Content |
+|---|---|
+| 0 | Header: type 1 (signal data with stream ID), class ID, trailer, TSI = UTC, TSF = real-time picoseconds, 4-bit packet count, size 2048 |
+| 1 | Stream ID (`m2sdr_set_rx_vrt()`) |
+| 2-3 | Class ID: OUI (placeholder `0xD2D500`), information class `0x0001`, packet class (`0x0001` sc16, `0x0002` sc8, `\| 0x0100` for 2T2R) |
+| 4 | TSI: UTC seconds of the first sample |
+| 5-6 | TSF: picoseconds into that second |
+| 7-2046 | Payload: 2040 samples, `I << 16 \| Q` per sc16 sample (A/B interleaved in 2T2R) |
+| 2047 | Trailer: Calibrated Time, Valid Data, Reference Lock, Sample Loss |
+
+**How the time is made.** The time comes from the GPS inputs alone. It does not use the board ns clock, the host, or `m2sdr_gps_set_sync()`.
+
+1. Each RX word carries a count of AD9361 data clock (`rfic_clk`) cycles, taken where the sample enters the FPGA.
+2. On each qualified GPS PPS the gateware latches that counter (`C`). It gives the PPS a UTC second `S`: the decoded NAV-TIMEUTC second + 1 when a fresh decode is waiting (the GPS sends the second that just began, before the next PPS), else the previous `S + 1`.
+3. The difference between two PPS latches is the measured cycles per GPS second, `N`. From `N` the gateware computes a picosecond period in fixed point (`2^32 * 1e12 / N`).
+4. For the first sample of a packet stamped `t`: `q, r = divmod(t - C, N)`, `TSI = S + q`, `TSF = round(r * period)`.
+
+So the TSF is exact to the sample clock as measured against GPS, with no drift between PPS edges. The gateware keeps the last two PPS records, so a packet stamped just before a PPS still gets the previous second.
+
+**Trailer flags.**
+- **Calibrated Time** needs three things: a UTC second decoded from the GPS, two GPS seconds whose cycle counts agree within 1/4096, and the packet within two seconds of a PPS.
+- **Reference Lock** is the same without the UTC condition.
+- **Sample Loss** is set when the packet starts later than the shortest packet spacing seen so far, which means samples were dropped where they enter the fabric.
+
+After a sample rate change the time is uncalibrated for about two seconds, until two PPS confirm the new rate.
+
+**Fixed offsets (calibrate per rate and filter setup).** The stamp is taken where a sample enters the FPGA, after the AD9361 receive chain (ADC, half-band decimators, FIR). So the time is late by that chain's group delay, which depends on the sample rate and FIR setup and reaches several µs at low rates. The PPS latch adds a much smaller delay in the other direction, a few `rfic_clk` cycles. Measure the net offset once per rate and filter setup, for example with an RF pulse triggered from the PPS. Then set it with `m2sdr_set_rx_vrt_offset(dev, cycles)`: the gateware subtracts that many `rfic_clk` cycles from every stamp before converting it.
+
+```sh
+./litex_m2sdr.py --variant=m2 --with-pcie --pcie-lanes=4 --pcie-dma-table-depth=2048 --with-gps --with-m2-gpio --with-rx-vrt --build
+./m2sdr_rf ...                       # Configure the RF as usual.
+./m2sdr_util vrt-status              # GPS time: UTC valid, rate, PPS records.
+./m2sdr_util vrt-check 4000 verbose  # Stream packets and compare their time with the host clock.
+./m2sdr_record --enable-header capture.vrt 64M   # (after vrt-enable on) raw packets to a file.
+```
+
+libm2sdr: `m2sdr_set_rx_vrt()`, `m2sdr_get_rx_vrt_status()`, `m2sdr_set_rx_vrt_offset()` (cycles subtracted from each stamp: the calibrated receive chain delay, see above), `m2sdr_vrt_parse()`, `m2sdr_vrt_payload_to_sc16()`, capability `M2SDR_FEATURE_RX_VRT`. Stream with `rx_header_enable = true` and `rx_strip_header = false`, and read whole buffers. The legacy header timestamp parser does not apply to VRT buffers.
+
 ## Gateware Version
 
 The capability block reports the gateware release, the litex_m2sdr commit it was built from (with a dirty flag), and the build time: `m2sdr_get_gateware_version()`, `m2sdr_util info` ("Gateware Version"), and the ds service log. Releases start at v1.1.0 (`GATEWARE_VERSION` in `gateware/capability.py`). Every change bumps the patch number only. Compare versions as integers with `M2SDR_GATEWARE_VERSION(major, minor, patch)`. Images built before the register existed report `known = false`; their build date is still in the SoC identifier.

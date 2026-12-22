@@ -342,3 +342,19 @@ def test_gps_time_pps_bypass_ignores_the_pin():
     assert st["status_after"] == 0
     assert st["pps_after"] == 1 and st["sync_after"] == 1 and st["ppst_after"] == 777
     assert syncs == [utc_epoch(2026, 11, 16, 17, 0, 0)]
+
+# Verilog sizing -----------------------------------------------------------------------------------
+
+def test_decoder_verilog_epoch_is_not_truncated():
+    """The 11-16 gateware read epoch mod 2**17 on hardware: Migen emitted the epoch sum as
+    $signed({1'd0, (days*86400 + sod)}) + round, and a Verilog concatenation sizes its contents to
+    their own (17-bit) width. The simulator cannot see that, so check the Verilog text: no
+    arithmetic may sit inside a concatenation."""
+    import re
+    from migen.fhdl.verilog import convert
+    dut = UBXTimeUTCDecoder()
+    v = str(convert(dut, ios={dut.sink_valid, dut.sink_data, dut.decoded, dut.ck_error,
+                                dut.epoch, dut.utc_valid, dut.t_acc, dut.nano}))
+    bad = [l.strip() for l in v.splitlines() if re.search(r"\{1'd0, \([^}]*[-+*]", l)]
+    assert not bad, bad
+    assert "86400" in v

@@ -71,14 +71,20 @@ class RXGainTagFramer(LiteXModule):
     source:     the same words, without the side field, one frame behind.
     tag_source: {tag, timestamp} per frame, queued once the frame's last word is stored.
     """
-    def __init__(self, data_width=64, fifo_depth=2048, tag_depth=4):
-        self.sink         = sink       = stream.Endpoint(rx_layout(data_width, with_gain=True))
+    def __init__(self, data_width=64, fifo_depth=2048, tag_depth=4, with_timestamp=False):
+        # with_timestamp: the sink also carries the per-word "timestamp" side field (the rfic_clk
+        # cycle stamp, see AD9361RFIC with_rx_timestamp); with use_sink_stamp set, a frame's stamp
+        # is its first word's side field instead of the timestamp input.
+        self.sink         = sink       = stream.Endpoint(rx_layout(data_width,
+            with_timestamp = with_timestamp,
+            with_gain      = True))
         self.source       = source     = stream.Endpoint(dma_layout(data_width))
         self.tag_source   = tag_source = stream.Endpoint([("tag", 64), ("timestamp", 64)])
         self.frame_cycles = Signal(32) # i Frame length in words (>= 1, <= fifo_depth).
         self.timestamp    = Signal(64) # i Stamp latched at each frame's first word.
         self.flush        = Signal()   # i Drop stored words/tags and restart framing.
         self.drain        = Signal()   # i While flushing: accept (and drop) incoming words.
+        self.use_sink_stamp = Signal() # i Stamp frames with the first word's timestamp side field.
         self.fifo_depth   = fifo_depth
 
         # # #
@@ -113,6 +119,13 @@ class RXGainTagFramer(LiteXModule):
             last.eq(count == (self.frame_cycles - 1)),
         ]
 
+        # Frame stamp: the timestamp input, or the first word's own side-field stamp.
+        frame_stamp = Signal(64)
+        if with_timestamp:
+            self.comb += frame_stamp.eq(Mux(self.use_sink_stamp, sink.timestamp, self.timestamp))
+        else:
+            self.comb += frame_stamp.eq(self.timestamp)
+
         # Tag state: registered over the frame, with the "_n" values including the current word.
         gain_index = sink.gain[0:RX_GAIN_INDEX_BITS]
         gain_lock  = sink.gain[RX_GAIN_LOCK_BIT]
@@ -129,7 +142,7 @@ class RXGainTagFramer(LiteXModule):
             lock_n.eq(   Mux(first, gain_lock,  lock)),
             valid_n.eq(  Mux(first, gain_valid, valid & gain_valid)),
             changed_n.eq(Mux(first, 0,          changed | (gain_index != base))),
-            ts_n.eq(     Mux(first, self.timestamp, ts)),
+            ts_n.eq(     Mux(first, frame_stamp, ts)),
         ]
         for c in range(RX_GAIN_TAG_CHUNKS):
             # Last write wins: each chunk ends up holding the index at its last word. Every chunk
@@ -183,7 +196,7 @@ class RXGainTagFramer(LiteXModule):
 
 class HeaderInserterExtractor(LiteXModule):
     def __init__(self, mode="inserter", data_width=64, with_csr=True,
-        with_gain_tag=False, gain_tag_fifo_depth=2048):
+        with_gain_tag=False, gain_tag_fifo_depth=2048, with_sink_timestamp=False):
         # The DMA header is a fixed 16 bytes (sync word + ns timestamp). At 64-bit it occupies
         # two stream words (HEADER then TIMESTAMP states); at 128-bit it fits in one word
         # ([timestamp(64) | sync(64)], low half = sync = first buffer bytes), so the FSM emits/
@@ -196,10 +209,18 @@ class HeaderInserterExtractor(LiteXModule):
         # word becomes the RX gain tag (see RXGainTagFramer above).
         assert not (with_gain_tag and mode != "inserter"), "The gain tag is an RX (inserter) feature."
         assert not (with_gain_tag and data_width != 64), "The gain tag needs the 64-bit datapath."
+        # with_sink_timestamp (gain-tag inserter only): the sink also carries the per-word rfic_clk
+        # "timestamp" side field; with sink_stamp set at runtime, frames are stored and forwarded
+        # (the gain-tag framer, whatever gain_tag_enable says) and each header's timestamp word is
+        # the frame's first-word rfic_clk stamp, raw (no rx_offset). The VITA 49.2 RX framer
+        # (gateware/vrt.py) turns that stamp into GPS UTC.
+        assert not (with_sink_timestamp and not with_gain_tag), "The sink timestamp needs the gain-tag framer."
         self.data_width    = data_width
         self.with_gain_tag = with_gain_tag
         single_word = (data_width == 128)
-        sink_description = rx_layout(data_width, with_gain=True) if with_gain_tag else dma_layout(data_width)
+        sink_description = rx_layout(data_width,
+            with_timestamp = with_sink_timestamp,
+            with_gain      = True) if with_gain_tag else dma_layout(data_width)
         self.sink   = sink   = stream.Endpoint(sink_description)       # i
         self.source = source = stream.Endpoint(dma_layout(data_width)) # o
 
@@ -236,6 +257,7 @@ class HeaderInserterExtractor(LiteXModule):
         # RX gain tag (inserter with with_gain_tag only).
         self.gain_tag_enable = Signal()   # i  CSR: tag the header word (needs header_enable).
         self.gain_tag_active = Signal()   # o  The tagged path is in use.
+        self.sink_stamp      = Signal()   # i  Stamp frames with the sink timestamp (with_sink_timestamp).
         # Header word / timestamp actually inserted by the last header (inserter).
         self.header_out     = Signal(64) # o
         self.stamp_out      = Signal(64) # o
@@ -283,12 +305,17 @@ class HeaderInserterExtractor(LiteXModule):
         hdr_pop   = Signal()
         if with_gain_tag:
             fsm_sink = stream.Endpoint(dma_layout(data_width))
-            self.framer = framer = RXGainTagFramer(data_width, fifo_depth=gain_tag_fifo_depth)
+            self.framer = framer = RXGainTagFramer(data_width, fifo_depth=gain_tag_fifo_depth,
+                with_timestamp = with_sink_timestamp)
             tagged = self.gain_tag_active
             fsm_reset = Signal()
+            sink_stamp = Signal()
+            if with_sink_timestamp:
+                self.comb += sink_stamp.eq(self.sink_stamp)
             self.comb += [
+                framer.use_sink_stamp.eq(sink_stamp),
                 # Frames longer than the frame FIFO could never complete: keep those untagged.
-                tagged.eq(self.header_enable & self.gain_tag_enable &
+                tagged.eq(self.header_enable & (self.gain_tag_enable | sink_stamp) &
                     (frame_cycles_eff <= gain_tag_fifo_depth)),
                 fsm_reset.eq(self.reset | ~self.enable),
                 framer.frame_cycles.eq(frame_cycles_eff),
@@ -303,7 +330,7 @@ class HeaderInserterExtractor(LiteXModule):
                     hdr_ts.eq(framer.tag_source.timestamp),
                     framer.tag_source.ready.eq(hdr_pop),
                 ).Else(
-                    sink.connect(fsm_sink, omit={"gain"}),
+                    sink.connect(fsm_sink, omit={"gain", "timestamp"}),
                     hdr_ready.eq(1),
                     hdr_word.eq(self.header),
                     hdr_ts.eq(stamp_time),
@@ -545,23 +572,27 @@ class TXHeaderExtractor(HeaderInserterExtractor):
 # RX Header Inserter -------------------------------------------------------------------------------
 
 class RXHeaderInserter(HeaderInserterExtractor):
-    def __init__(self, data_width=128, with_csr=True, with_gain_tag=False):
+    def __init__(self, data_width=128, with_csr=True, with_gain_tag=False, with_sink_timestamp=False):
         HeaderInserterExtractor.__init__(self,
-            mode          = "inserter",
-            data_width    = data_width,
-            with_csr      = with_csr,
-            with_gain_tag = with_gain_tag,
+            mode                = "inserter",
+            data_width          = data_width,
+            with_csr            = with_csr,
+            with_gain_tag       = with_gain_tag,
+            with_sink_timestamp = with_sink_timestamp,
         )
 
 # TX/RX Header -------------------------------------------------------------------------------------
 
 class TXRXHeader(LiteXModule):
-    def __init__(self, data_width, with_csr=True, with_rx_gain_tag=False):
+    def __init__(self, data_width, with_csr=True, with_rx_gain_tag=False, with_rx_sink_timestamp=False):
         # TX.
         self.tx = TXHeaderExtractor(data_width, with_csr)
 
         # RX.
-        self.rx = RXHeaderInserter(data_width, with_csr, with_gain_tag=with_rx_gain_tag)
+        self.rx = RXHeaderInserter(data_width, with_csr,
+            with_gain_tag       = with_rx_gain_tag,
+            with_sink_timestamp = with_rx_sink_timestamp,
+        )
 
         # CSR.
         if with_csr:
