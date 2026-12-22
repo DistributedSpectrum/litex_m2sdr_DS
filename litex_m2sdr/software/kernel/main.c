@@ -717,11 +717,11 @@ static int litepcie_dma_check_params(void)
 
 	for (i = 0; i < DMA_CHANNEL_COUNT; i++) {
 		uint32_t size    = dma_buffer_size[i];
-		uint32_t per_irq[3] = {
-			dma_buffer_per_irq[i], litepcie_dma_rx_per_irq(i), litepcie_dma_tx_per_irq(i)
-		};
-		static const char * const per_irq_name[3] = {
-			"dma_buffer_per_irq", "dma_rx_buffer_per_irq", "dma_tx_buffer_per_irq"
+		/* The values in force: the shared one is only checked when a direction follows it. */
+		uint32_t per_irq[2] = { litepcie_dma_rx_per_irq(i), litepcie_dma_tx_per_irq(i) };
+		const char *per_irq_name[2] = {
+			dma_rx_buffer_per_irq[i] ? "dma_rx_buffer_per_irq" : "dma_buffer_per_irq",
+			dma_tx_buffer_per_irq[i] ? "dma_tx_buffer_per_irq" : "dma_buffer_per_irq",
 		};
 		int k;
 
@@ -753,7 +753,7 @@ static int litepcie_dma_check_params(void)
 			}
 		}
 
-		for (k = 0; k < 3; k++) {
+		for (k = 0; k < 2; k++) {
 			if (per_irq[k] < 1 || per_irq[k] >= (uint32_t)dma_buffer_count ||
 			    (dma_buffer_count % per_irq[k]) != 0) {
 				pr_err("%s[%d]=%u invalid: must divide dma_buffer_count and be strictly less than it (1..%d)\n",
@@ -1048,6 +1048,40 @@ static void litepcie_stop_dma(struct litepcie_device *s)
 					       "DMA reader");
 	}
 }
+
+#ifdef CSR_CTRL_RESET_ADDR
+/* Disable the DMA engines the board may still be running at probe, after a stop that was not clean
+ * (crash, kexec), and tell if they are idle. A write request that waits for the bus master enable
+ * is not cancelled by the disable: it would go out to a buffer of the previous driver, already
+ * freed, once the board may master the bus. Gateware without the idle status bit reads as busy. */
+static bool litepcie_dma_quiet(struct litepcie_device *s)
+{
+	static const uint32_t engines[] = {
+		CSR_PCIE_DMA0_BASE + PCIE_DMA_WRITER_ENABLE_OFFSET,
+		CSR_PCIE_DMA0_BASE + PCIE_DMA_READER_ENABLE_OFFSET,
+#ifdef CSR_PCIE_DMA1_BASE
+		CSR_PCIE_DMA1_BASE + PCIE_DMA_WRITER_ENABLE_OFFSET,
+		CSR_PCIE_DMA1_BASE + PCIE_DMA_READER_ENABLE_OFFSET,
+#endif
+	};
+	int i, retry;
+
+	for (i = 0; i < ARRAY_SIZE(engines); i++)
+		litepcie_writel(s, engines[i], 0);
+	for (i = 0; i < ARRAY_SIZE(engines); i++) {
+		for (retry = 0; retry < 10; retry++) {
+			uint32_t v = litepcie_readl(s, engines[i]);
+
+			if (v != 0xffffffff && (v & PCIE_DMA_IDLE_STATUS))
+				break;
+			usleep_range(100, 200);
+		}
+		if (retry == 10)
+			return false;
+	}
+	return true;
+}
+#endif
 
 /* Interrupt handler for LitePCIe events */
 static irqreturn_t litepcie_interrupt(int irq, void *data)
@@ -2335,6 +2369,9 @@ static struct ptp_clock_info litepcie_ptp_info = {
 /* Probe the LitePCIe PCI device */
 static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
+#ifdef CSR_CTRL_RESET_ADDR
+	bool do_reset;
+#endif
 	int ret  = 0;
 	int irqs = 0;
 	uint8_t rev_id;
@@ -2413,7 +2450,12 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 	litepcie_writel(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR, 0);
 
 #ifdef CSR_CTRL_RESET_ADDR
-	if (reset_at_probe) {
+	do_reset = reset_at_probe;
+	if (!do_reset && !litepcie_dma_quiet(litepcie_dev)) {
+		dev_warn(&dev->dev, "DMA not idle at probe (unclean stop?), resetting the SoC\n");
+		do_reset = true;
+	}
+	if (do_reset) {
 		litepcie_writel(litepcie_dev, CSR_CTRL_RESET_ADDR, 1);
 		msleep(10);
 
@@ -2566,7 +2608,7 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 		goto fail2;
 	}
 
-	/* Core was reset and DMA buffers are now mapped: it is safe to let the
+	/* Core is quiet (or was reset) and DMA buffers are now mapped: it is safe to let the
 	 * device bus-master (held off since pcim_enable_device above). */
 	litepcie_stop_dma(litepcie_dev);
 	pci_set_master(dev);

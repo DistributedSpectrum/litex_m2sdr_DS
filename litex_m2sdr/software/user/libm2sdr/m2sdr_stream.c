@@ -2137,8 +2137,9 @@ static int64_t pcie_live_cursor(struct m2sdr_dev *dev, uint32_t loop_status_addr
     /* The live index can read a little behind the IRQ-updated count. Taken modulo the ring,
      * that small negative delta became almost a whole ring ahead: a false RX overflow, a ring
      * of samples skipped and the RX timeline shifted (seen with srsUE: SFN/slot sync lost
-     * after attach). A delta beyond half the ring is that case: keep the count. */
-    if (delta > buf_count / 2)
+     * after attach). A delta of half the ring or more is that case (in a ring of two buffers, one
+     * behind and one ahead read the same): keep the count. */
+    if (delta >= buf_count / 2)
         return stale;
     return stale + delta;
 }
