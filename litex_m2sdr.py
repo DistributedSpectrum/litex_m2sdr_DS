@@ -1463,6 +1463,10 @@ class BaseSoC(SoCMini):
 
         # RFIC clock domain.
         platform.add_period_constraint(self.ad9361.cd_rfic.clk, 1e9/platform.rfic_clk_freq)
+        # Async crossing to sys by signal, not by name only: the PHY has a second clock domain object
+        # named rfic (reset synchronizer), and which of the two nets is named rfic_clk and which
+        # rfic_clk_1 depends on the build.
+        platform.add_false_path_constraints(self.crg.cd_sys.clk, self.ad9361.cd_rfic.clk)
 
         # Oversampling (491.52 MHz rfic_clk) timing exceptions, owned by the RFIC core/PHY;
         # a no-op on the standard build.
